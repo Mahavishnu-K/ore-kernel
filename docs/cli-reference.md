@@ -188,7 +188,16 @@ ore manifest my_agent
 
 The wizard dynamically prompts based on selections:
 - **Resources**: Picks `allowed_models` from your installed models (or `* (any installed model)`), and configures `max_tokens_per_minute`, Stateful Paging, and Memory Compaction limits (`max_json_tokens`).
-- **Network**: Prompts to block data exfiltration (forces `allowed_methods = ["GET"]`).
+- **Network**: Prompts to block data exfiltration (forces `allowed_methods = ["GET"]`). It can then set up **credential injection** for any of the listed domains, so the agent calls an API without ever holding its key:
+  1. You pick the domains that need a key.
+  2. For each one you pick the auth style:
+     - Bearer token: `Authorization: Bearer <key>` (Stripe, OpenAI, GitHub);
+     - API-key header: for example Anthropic's `x-api-key`;
+     - a custom header and template.
+  3. You name the secret. It's suggested from the domain (`api.stripe.com` → `ORE_SECRET_STRIPE`), and typing `stripe` also works.
+  4. Optionally, you add more headers for the same domain (such as `anthropic-version`) and narrow the paths the key may be sent to.
+
+  Each answer is checked as you type, against the same rules the kernel applies at load time. The wizard writes `inject_headers` into the rule, and at the end lists each secret name and whether it's already set in your shell or in `<ore_dir>/secrets.env`. It never asks for the key itself. See [Manifest Reference → Credential injection](./manifest-reference.md#credential-injection-inject_headers).
 - **Execution**: Configures WASM execution, `allowed_language_runtimes`, Raw Host Shell access, and whether this is a **coding/database agent** (`is_coding_agent`), which stops the firewall from blocking prompts that contain SQL or code.
 - **IPC**: Configures Agent-to-Agent Swarm, Semantic Pipes, Semantic Persistence, and Time Decay.
 

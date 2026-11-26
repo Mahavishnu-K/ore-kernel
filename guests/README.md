@@ -55,6 +55,7 @@ Both host functions take `(method, url, headers, body, filename)` as pointer/len
 | `-2` | Blocked: HTTP method not allowed for this domain |
 | `-3` | HTTP failure (client error, connection, interrupted stream) |
 | `-4` | Writing the response file failed |
+| `-6` | Refused: a credential the matching rule injects (`inject_headers`) isn't configured on the kernel host |
 
 | Runtime | Exposed as | Source |
 |---|---|---|

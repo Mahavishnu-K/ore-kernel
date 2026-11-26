@@ -58,6 +58,8 @@ allow_localhost_access = false
 domain = "api.github.com"              # Exact host match, or "*"
 allowed_methods = ["GET", "POST"]      # Specific HTTP verbs, or ["*"]
 allowed_paths = ["/repos*"]            # "*", a "/prefix*", or an exact path (and below)
+# Optional: headers the kernel adds on the host side. The secret never enters the sandbox.
+inject_headers = { Authorization = "Bearer ${ORE_SECRET_GITHUB}" }
 
 # ─── Execution ───────────────────────────────────
 [execution]
@@ -141,13 +143,43 @@ WASI can only mount directories, not individual files.
 | `allow_localhost_access` | bool | `false` · required in section | Whether sandboxed tools can reach this machine: `localhost`, `127.0.0.0/8`, `0.0.0.0`, `::1`, and link-local addresses such as the cloud metadata IP `169.254.169.254` |
 | `rules` | NetworkRule[] | `[]` | `[[network.rules]]` entries. See below |
 
-**`[[network.rules]]`** (all three fields required per rule):
+**`[[network.rules]]`** (the first three fields are required per rule):
 
 | Field | Type | Description |
 |---|---|---|
 | `domain` | string | Host that must **exactly** equal the URL's host (`api.github.com` doesn't cover `github.com`), or `"*"` for any host |
 | `allowed_methods` | string[] | HTTP methods allowed for that host, or `["*"]` |
 | `allowed_paths` | string[] | Paths allowed on that host: `"*"` for all, `"/prefix*"` for a prefix, or a plain path for that path and everything below it (`"/api"` covers `/api/v1` but not `/apiary`). An empty list allows nothing |
+| `inject_headers` | table | Optional. Headers the kernel adds to requests this rule allows, for API keys the agent must never see. Values are templates: `${ORE_SECRET_NAME}` is replaced on the kernel host, the rest is literal text. See below |
+
+#### Credential injection (`inject_headers`)
+
+An agent that calls a private API doesn't need the key. Bind the key to the rule, and the kernel adds it to the outbound request after the egress check:
+
+```toml
+[[network.rules]]
+domain = "api.stripe.com"
+allowed_methods = ["GET", "POST"]
+allowed_paths = ["/v1/*"]
+inject_headers = { Authorization = "Bearer ${ORE_SECRET_STRIPE}" }
+
+[[network.rules]]
+domain = "api.anthropic.com"
+allowed_methods = ["POST"]
+allowed_paths = ["/v1/messages"]
+inject_headers = { x-api-key = "${ORE_SECRET_ANTHROPIC}", anthropic-version = "2023-06-01" }
+```
+
+The agent's code then calls the API with no key at all, for example `requests.post("https://api.stripe.com/v1/charges", data=...)`. This works the same from sandboxed Python and JavaScript and from `/net/fetch`.
+
+- **Where secrets live:** the kernel host only, as `ORE_SECRET_*` environment variables or in `<ore_dir>/secrets.env`. See [Configuration → Secrets](./configuration.md#secrets-for-credential-injection). Only `ORE_SECRET_*` names can be referenced, so a manifest can't reach the kernel's other environment variables.
+- **Which rule applies:** the first rule, in manifest order, that matches the request's host, method, and path. Only its headers are added, so rules for different paths of one API can carry different keys, or none.
+- **What the agent can't do:**
+  - **Override a credential:** a header it sets with the same name is dropped.
+  - **Read it back:** if a response contains the secret (an API that echoes request headers), the kernel replaces it with `[ORE SECRET REDACTED]` in the response headers and body.
+- **Transport:** credentials are only sent over `https`. The one exception is plain `http` to this machine's loopback interface when `allow_localhost_access = true`.
+- **Redirects:** a credentialed request may only redirect within the same host over `https`; any other redirect is refused.
+- **Missing secret:** if a referenced secret isn't set (or is empty), the request is refused with `-6` (HTTP `503` from `/net/fetch`) and nothing is sent. The kernel also logs a `[SECURITY WARNING]` at boot for each missing secret.
 
 ### `[execution]`
 
@@ -203,6 +235,10 @@ Validation rules (`AppManifest::validate`):
 - **Immutable anchor:** `stateful_paging` cannot be `true` if `json_history` is `false`. JSON history is required for KV-cache recovery and compaction.
 - **Non-zero budget:** `max_tokens_per_minute` cannot be `0`.
 - **Paging space:** if `stateful_paging` is `true`, `max_kv_cache_mb` cannot be `0`.
+- **Credential injection:** for each rule with `inject_headers`:
+  - the `domain` cannot be `"*"`;
+  - each header name must be a valid HTTP header token, and not one that controls the request itself (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`, `Proxy-Connection`);
+  - every `${...}` placeholder must be closed and name an `ORE_SECRET_[A-Z0-9_]+` secret.
 
 ---
 

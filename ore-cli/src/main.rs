@@ -1,4 +1,5 @@
 mod cli;
+mod credentials;
 mod interactive;
 mod telemetry;
 mod toolchain;

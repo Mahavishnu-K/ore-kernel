@@ -647,7 +647,8 @@ const NET_FETCH_MAX_BODY: u64 = 10 * 1024 * 1024;
 /// POST /net/fetch - HTTP egress for agents running outside the WASM sandbox
 /// (Python / TypeScript SDKs). Applies exactly the policy sandboxed tools get from
 /// `ore::fetch`: the agent's `[network]` rules for domain, method, and path, the
-/// localhost / link-local block, and a re-check of every redirect hop.
+/// localhost / link-local block, a re-check of every redirect hop, and the rule's
+/// `inject_headers` credentials (resolved here, so the calling process never sees them).
 pub async fn network_fetch(
     State(state): State<Arc<KernelState>>,
     Json(payload): Json<NetFetchRequest>,
@@ -746,6 +747,9 @@ pub async fn network_fetch(
                 -1 | -2 => StatusCode::FORBIDDEN, // firewall: domain, path, localhost, method
                 -3 => StatusCode::BAD_GATEWAY,    // upstream unreachable or failed mid-stream
                 -5 => StatusCode::PAYLOAD_TOO_LARGE,
+                ore_core::sandbox::net::fetch::ERR_CREDENTIAL_UNAVAILABLE => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             kprintln!("-> [NET FETCH] Refused for '{}': {}", payload.app_id, msg);

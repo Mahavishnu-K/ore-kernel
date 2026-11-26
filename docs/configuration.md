@@ -86,6 +86,32 @@ Per-model overrides for the GPU scheduler, keyed by model name.
 | `ORE_GPU_ID` | `0` | NVIDIA GPU index the scheduler reads VRAM from through NVML. If NVML isn't available, the scheduler falls back to system-memory figures |
 | `HF_TOKEN` | - | Hugging Face token for `ore pull` of gated models |
 | `ORE_ZIG` | - | Path to the `zig` binary `ore mktool` should use. Otherwise it uses `zig` on `PATH`, then its managed install in `toolchains/zig-0.17.0/`, installing that automatically if needed |
+| `ORE_SECRET_*` | - | Secrets the kernel injects into agents' outbound requests (`inject_headers` in a manifest's `[[network.rules]]`). See below |
+
+---
+
+## Secrets for Credential Injection
+
+Manifests can bind an API key to a network rule, for example `inject_headers = { Authorization = "Bearer ${ORE_SECRET_STRIPE}" }`, so agents call the API without ever holding the key. See [Manifest Reference → Credential injection](./manifest-reference.md#credential-injection-inject_headers).
+
+The kernel resolves each `${ORE_SECRET_NAME}` placeholder on the host, from two sources in this order:
+
+1. **The `ore-server` process environment:** for example `ORE_SECRET_STRIPE=sk_live_...` set in the shell, the systemd unit.
+2. **`<ore_dir>/secrets.env`:** loaded once at boot. The format:
+
+   ```bash
+   # One secret per line; blank lines and comments are allowed.
+   ORE_SECRET_STRIPE=sk_live_...
+   ORE_SECRET_ANTHROPIC="sk-ant-..."   # surrounding quotes are optional
+   export ORE_SECRET_GITHUB=ghp_...    # a leading `export` is accepted
+   ```
+
+The environment variable wins if both define a name. Notes:
+
+- **Only `ORE_SECRET_*` names.** Other keys in `secrets.env` are ignored with a warning, and manifests can only reference `ORE_SECRET_*` names. That keeps a manifest from sending any other kernel environment variable (such as `AWS_SECRET_ACCESS_KEY`) to a domain it picks.
+- **Protect the file.** On Linux and macOS, run `chmod 600 secrets.env`. The kernel warns at boot if other users can read it. `secrets.env` is in `.gitignore`.
+- **Restart after changes.** `secrets.env` is read once at boot, and a running process's environment can't be changed from outside. Restart the kernel after adding, rotating, or removing a secret in either place.
+- **Boot log:** the kernel logs the *names* of the secrets it loaded (never values), and a `[SECURITY WARNING]` for every secret a manifest references that isn't set. Requests that need a missing secret are refused with `-6`.
 
 ---
 

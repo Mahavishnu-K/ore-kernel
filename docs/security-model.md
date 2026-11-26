@@ -12,6 +12,7 @@
 | **Resource Exhaustion** | An agent spams inference, or a tool loops forever | Per-agent rate limiting, WASM fuel limits |
 | **Cross-Agent Snooping** | An agent reads another agent's memory or messages | Manifest-enforced IPC permissions |
 | **Host Compromise via Tools** | Agent-generated code touches files or the network | WASM sandbox: capability file system, no sockets, egress proxy |
+| **API Key Leakage** | A prompt-injected agent prints or sends the API keys it holds; keys end up in logs, history, or memory state | Credential injection: keys stay on the kernel host and are added to the outbound request by the egress proxy, so the agent never holds one |
 | **GPU Starvation** | Agents compete for VRAM | Scheduler with RAII leases and VRAM admission control |
 
 The **hard boundaries** are authentication, manifest permissions, and the WASM sandbox. The context firewall is a best-effort filter on prompt text.
@@ -200,6 +201,16 @@ The sandbox has **no raw TCP/UDP access**. Outbound HTTP is routed through the k
 4. **Path traversal protection.** Download file names containing `/`, `\`, or `..` are rejected.
 5. **Streamed responses.** Bodies are streamed to `/ore_tmp` on disk rather than buffered in RAM.
 6. **Runtime shims.** The Node.js (`commonjs.js`) and Python (`bootstrap.py`) shims route `fetch`, `requests`, and `httpx` through the proxy.
+7. **Credential injection.** A rule's `inject_headers` (for example `Authorization = "Bearer ${ORE_SECRET_STRIPE}"`) are resolved on the kernel host and added to requests that rule allows. The key never enters the sandbox, the agent's environment, or its files. The proxy enforces these rules:
+   - **Bound to one rule:** only the first rule matching host, method, and path contributes headers, and a `"*"` domain rule can't carry any.
+   - **Kernel secrets only:** only `ORE_SECRET_*` names can be referenced, so a downloaded manifest can't name the kernel's other environment variables.
+   - **HTTPS only:** credentials go over `https`, or over `http` only to the loopback interface when `allow_localhost_access = true`.
+   - **No redirect off origin:** a credentialed request can't follow a redirect to another host or to plain `http`. This includes custom headers such as `x-api-key`, which reqwest would otherwise forward.
+   - **Agent can't override or read back:**
+     - a guest header with the same name is dropped;
+     - the secret value is replaced with `[ORE SECRET REDACTED]` in response headers and in the streamed body, which catches APIs that echo request headers.
+   - **Never logged:** logs name the header and the secret, never the value.
+   - **Fail closed:** a missing or empty secret, or one containing control characters, refuses the request with `-6`; it's never sent unauthenticated.
 
 ---
 
@@ -222,6 +233,7 @@ These are tracked in the [Roadmap](../ROADMAP.md#phase-4-hardening-current-focus
 | **Sandbox memory** | There's no memory cap: a tool can grow its linear memory up to the wasm32 limit (4 GiB). |
 | **Firewall** | Regex heuristics: paraphrased injections pass, and some rules produce false positives (see [Context Firewall](./kernel-internals/context-firewall.md)). |
 | **Auth** | A single shared token, with no per-agent identity: the `app_id` in a request is trusted. |
+| **Credential reflection** | Response scrubbing only catches the exact secret value. An API that returns an encoded or derived form of the key (base64, a hash, a substring) would reach the agent. Bind credentials only to the API paths the agent needs. |
 
 ---
 

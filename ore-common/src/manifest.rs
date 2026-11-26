@@ -6,6 +6,7 @@ use crate::constants::{
 };
 use crate::protocol::VectorMode;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Master Agent Manifest schema representing zero-trust capability permissions.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
@@ -111,6 +112,180 @@ pub struct NetworkRule {
     pub domain: String,
     pub allowed_methods: Vec<String>,
     pub allowed_paths: Vec<String>,
+    /// Headers the kernel adds to requests this rule allows, e.g.
+    /// `Authorization = "Bearer ${ORE_SECRET_STRIPE}"`. `${NAME}` placeholders are
+    /// resolved on the kernel host (env var, then `<ore_dir>/secrets.env`), so the
+    /// secret never enters the sandbox.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inject_headers: BTreeMap<String, String>,
+}
+
+/// Prefix every secret a manifest may reference must start with. A manifest is a
+/// downloadable file, so it must not be able to name arbitrary kernel env vars.
+pub const SECRET_NAME_PREFIX: &str = "ORE_SECRET_";
+
+/// Headers a rule may not inject: they control framing or routing of the request itself.
+const FORBIDDEN_INJECT_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "keep-alive",
+    "proxy-connection",
+];
+
+/// True if `name` is an allowed secret name: `ORE_SECRET_` followed by `[A-Z0-9_]+`.
+pub fn is_valid_secret_name(name: &str) -> bool {
+    name.strip_prefix(SECRET_NAME_PREFIX).is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
+/// Parses `<ore_dir>/secrets.env`: `KEY=value` lines, blank lines and `#` comments allowed,
+/// an optional leading `export`, and one pair of matching surrounding quotes stripped from
+/// values. Returns the `ORE_SECRET_*` secrets and the names of other keys, which are ignored.
+/// Shared by the kernel and `ore manifest`, so both read the file the same way.
+pub fn parse_secrets_env(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut secrets = BTreeMap::new();
+    let mut ignored = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_start_matches("export ").trim();
+        let mut value = value.trim();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = &value[1..value.len() - 1];
+        }
+        if is_valid_secret_name(key) {
+            secrets.insert(key.to_string(), value.to_string());
+        } else {
+            ignored.push(key.to_string());
+        }
+    }
+    (secrets, ignored)
+}
+
+/// Splits a header template into literal text and `${NAME}` placeholders.
+fn template_parts(template: &str) -> Result<Vec<(bool, &str)>, String> {
+    let mut parts = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        if start > 0 {
+            parts.push((false, &rest[..start]));
+        }
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unterminated '${{' in header template '{}'", template))?;
+        let name = &after[..end];
+        if !is_valid_secret_name(name) {
+            return Err(format!(
+                "'${{{}}}' is not an allowed secret name (must be {}[A-Z0-9_]+)",
+                name, SECRET_NAME_PREFIX
+            ));
+        }
+        parts.push((true, name));
+        rest = &after[end + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push((false, rest));
+    }
+    Ok(parts)
+}
+
+/// The secret names a header template references, in order.
+pub fn template_secret_names(template: &str) -> Result<Vec<String>, String> {
+    Ok(template_parts(template)?
+        .into_iter()
+        .filter(|(is_secret, _)| *is_secret)
+        .map(|(_, name)| name.to_string())
+        .collect())
+}
+
+/// Renders a header template, resolving each `${NAME}` with `lookup`.
+/// Errors name the missing secret, never a value.
+pub fn render_header_template(
+    template: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    for (is_secret, text) in template_parts(template)? {
+        if is_secret {
+            let value = lookup(text).ok_or_else(|| format!("secret '{}' is not set", text))?;
+            out.push_str(&value);
+        } else {
+            out.push_str(text);
+        }
+    }
+    Ok(out)
+}
+
+/// RFC 9110 token characters, the only ones allowed in a header name.
+fn is_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Checks one `inject_headers` entry: a valid, injectable header name and a template whose
+/// placeholders are closed and name `ORE_SECRET_*` secrets. Used by manifest validation
+/// and by `ore manifest`, so both apply the same rules.
+pub fn validate_inject_header(name: &str, template: &str) -> Result<(), String> {
+    if !is_header_token(name) {
+        return Err(format!("'{}' is not a valid header name", name));
+    }
+    if FORBIDDEN_INJECT_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+        return Err(format!("'{}' cannot be injected", name));
+    }
+    template_parts(template).map(|_| ())
+}
+
+impl NetworkRule {
+    /// Every secret this rule's `inject_headers` reference, deduplicated.
+    /// Templates that don't parse contribute nothing (validation reports them).
+    pub fn secret_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .inject_headers
+            .values()
+            .filter_map(|t| template_secret_names(t).ok())
+            .flatten()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn validate_inject_headers(&self) -> Result<(), String> {
+        if self.inject_headers.is_empty() {
+            return Ok(());
+        }
+        if self.domain.trim() == "*" {
+            return Err(
+                "FATAL: a '*' domain rule cannot use 'inject_headers'. Bind credentials to a named domain."
+                    .to_string(),
+            );
+        }
+        for (name, template) in &self.inject_headers {
+            validate_inject_header(name, template)
+                .map_err(|e| format!("FATAL: 'inject_headers' for '{}': {}.", self.domain, e))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -258,6 +433,11 @@ impl AppManifest {
             return Err("FATAL: 'max_kv_cache_mb' cannot be 0. Give the agent at least some physical VRAM space.".to_string());
         }
 
+        // RULE 3: Credentials are bound to named domains, safe headers, and ORE_SECRET_* names.
+        for rule in &self.network.rules {
+            rule.validate_inject_headers()?;
+        }
+
         Ok(())
     }
 }
@@ -305,6 +485,97 @@ mod tests {
 
         manifest.resources.allowed_models = vec!["*".to_string()];
         assert_eq!(manifest.default_model(), None);
+    }
+
+    fn manifest_with_rule(domain: &str, headers: &[(&str, &str)]) -> AppManifest {
+        let mut manifest = AppManifest {
+            app_id: "agent".to_string(),
+            ..Default::default()
+        };
+        manifest.network.rules.push(NetworkRule {
+            domain: domain.to_string(),
+            allowed_methods: vec!["GET".to_string()],
+            allowed_paths: vec!["*".to_string()],
+            inject_headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        });
+        manifest
+    }
+
+    #[test]
+    fn test_inject_headers_valid() {
+        let m = manifest_with_rule(
+            "api.stripe.com",
+            &[("Authorization", "Bearer ${ORE_SECRET_STRIPE}")],
+        );
+        assert!(m.validate().is_ok());
+        assert_eq!(m.network.rules[0].secret_names(), ["ORE_SECRET_STRIPE"]);
+    }
+
+    #[test]
+    fn test_inject_headers_on_wildcard_domain_invalid() {
+        let m = manifest_with_rule("*", &[("Authorization", "Bearer ${ORE_SECRET_X}")]);
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn test_inject_headers_bad_header_names_invalid() {
+        for name in ["Host", "content-length", "Bad Header", "", "x\r\ny"] {
+            let m = manifest_with_rule("api.x.com", &[(name, "${ORE_SECRET_X}")]);
+            assert!(m.validate().is_err(), "{:?}", name);
+        }
+    }
+
+    #[test]
+    fn test_inject_headers_bad_placeholders_invalid() {
+        for template in [
+            "Bearer ${AWS_SECRET_ACCESS_KEY}",
+            "Bearer ${ORE_SECRET_}",
+            "Bearer ${ore_secret_x}",
+            "Bearer ${ORE_SECRET_X",
+        ] {
+            let m = manifest_with_rule("api.x.com", &[("Authorization", template)]);
+            assert!(m.validate().is_err(), "{}", template);
+        }
+    }
+
+    #[test]
+    fn test_parse_secrets_env() {
+        let (secrets, ignored) = parse_secrets_env(
+            "# stripe\n\
+             ORE_SECRET_STRIPE=sk_test_abc=def\n\
+             \n\
+             export ORE_SECRET_QUOTED=\"with spaces\"\n\
+             ORE_SECRET_SINGLE='x'\n\
+             AWS_SECRET_ACCESS_KEY=nope\n\
+             not a pair\n",
+        );
+        assert_eq!(secrets["ORE_SECRET_STRIPE"], "sk_test_abc=def");
+        assert_eq!(secrets["ORE_SECRET_QUOTED"], "with spaces");
+        assert_eq!(secrets["ORE_SECRET_SINGLE"], "x");
+        assert_eq!(secrets.len(), 3);
+        assert_eq!(ignored, ["AWS_SECRET_ACCESS_KEY"]);
+    }
+
+    #[test]
+    fn test_render_header_template() {
+        let lookup = |name: &str| match name {
+            "ORE_SECRET_USER" => Some("alice".to_string()),
+            "ORE_SECRET_PASS" => Some("s3cr$t".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            render_header_template("${ORE_SECRET_USER}:${ORE_SECRET_PASS}", lookup).unwrap(),
+            "alice:s3cr$t"
+        );
+        assert_eq!(
+            render_header_template("static-$value", lookup).unwrap(),
+            "static-$value"
+        );
+        let err = render_header_template("Bearer ${ORE_SECRET_MISSING}", lookup).unwrap_err();
+        assert!(err.contains("ORE_SECRET_MISSING"));
     }
 
     #[test]

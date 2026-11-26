@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Credential injection** (`inject_headers` in `[[network.rules]]`): the kernel adds API keys to agents' outbound requests on the host side, so agents call private APIs without ever holding a key. Example: `inject_headers = { Authorization = "Bearer ${ORE_SECRET_STRIPE}" }`.
+  - **Where secrets come from:** `ORE_SECRET_*` environment variables or `<ore_dir>/secrets.env`. Manifests can only reference `ORE_SECRET_*` names.
+  - **Which paths it covers:** `ore::fetch`, `ore::fetch_async`, the Python/JS network portal, and `/net/fetch`.
+  - **Safeguards:**
+    - credentials come only from the first rule matching host + method + path, and never from a `"*"` rule;
+    - HTTPS only (or loopback with `allow_localhost_access`);
+    - no redirect off the original host;
+    - a guest header with the same name is replaced;
+    - secret values are scrubbed from response headers and body;
+    - values are never logged;
+    - a missing secret refuses the request with the new code `-6` (`/net/fetch`: `503`).
+  - **Docs:** manifest reference, security model (Layer 7) and configuration.
 - **WebAssembly Host Syscalls (`ore::fetch` & `ore::fetch_async`)**:
   - `ore::fetch` now supports passing custom HTTP headers via guest memory pointer and length (`headers_ptr`, `headers_len`) as a JSON string, parsed safely into `HashMap<String, String>` and forwarded to reqwest.
   - Implemented asynchronous non-blocking fetch host syscall (`ore::fetch_async` in host linker, exported to guests as `ore_fetch_async` / `_ore.fetch_async` / `__ore__.fetchAsync`). Dispatches the egress request in a background thread and immediately returns status 0 to unblock the guest, writing streaming response metadata to `<filename>.meta` and completion status to `<filename>.done` (or 502 sentinel on failure).

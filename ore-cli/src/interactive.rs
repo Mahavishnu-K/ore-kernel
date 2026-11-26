@@ -4,6 +4,7 @@ use reqwest::Client;
 use std::fs;
 use std::process::exit;
 
+use crate::credentials::{configure_credential, print_secret_instructions};
 use crate::utils::{get_ore_dir, get_ore_theme, print_panel, print_section_divider};
 use ore_common::config::DEFAULT_EMBEDDER_KEEP_ALIVE_SECS;
 use ore_common::constants;
@@ -398,8 +399,47 @@ pub async fn run_manifest_wizard(app_id: &String, client: &Client) {
                 domain,
                 allowed_methods: methods.clone(),
                 allowed_paths: vec!["*".to_string()],
+                inject_headers: Default::default(),
             })
             .collect();
+
+        // Credential injection: API keys stay on the kernel host; the agent never sees them.
+        let named_domains: Vec<String> = manifest
+            .network
+            .rules
+            .iter()
+            .map(|r| r.domain.clone())
+            .filter(|d| d != "*")
+            .collect();
+        if network_enabled && !named_domains.is_empty() {
+            let wants_credentials = Confirm::new("Inject API credentials for any of these domains?")
+                .with_default(false)
+                .with_help_message(
+                    "The kernel adds the API key to the agent's requests. The agent itself never sees the key.",
+                )
+                .with_render_config(theme)
+                .prompt()
+                .unwrap_or(false);
+
+            if wants_credentials {
+                let chosen = MultiSelect::new("Which domains need a credential?", named_domains)
+                    .with_help_message("Space to toggle, Enter to confirm")
+                    .with_render_config(theme)
+                    .prompt()
+                    .unwrap_or_default();
+                for domain in chosen {
+                    if let Some(rule) = manifest
+                        .network
+                        .rules
+                        .iter_mut()
+                        .find(|r| r.domain == domain)
+                    {
+                        configure_credential(rule, theme);
+                    }
+                }
+                print_secret_instructions(&manifest.network.rules);
+            }
+        }
     }
 
     // --- 5. EXECUTION ---

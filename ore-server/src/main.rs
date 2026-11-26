@@ -38,6 +38,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&token_path, &session_token).expect("Failed to write security token.");
     kprintln!("-> [SECURITY] Master Token generated and secured to disk.");
 
+    // Secrets for `inject_headers` must be loaded before manifests, which warn about missing ones.
+    let secrets_path = paths::get_ore_dir().join("secrets.env");
+    let loaded = ore_core::sandbox::net::secrets::load_secrets_file(&secrets_path);
+    if loaded > 0 {
+        kprintln!(
+            "-> [SECURITY] Loaded {} injectable secret(s) from '{}': {}",
+            loaded,
+            secrets_path.display(),
+            ore_core::sandbox::net::secrets::file_secret_names().join(", ")
+        );
+    }
+
     kprintln!("-> Sweeping /manifests for installed Apps...");
     let manifests_dir = paths::get_manifests_dir();
     let app_registry = AppRegistry::boot_load(manifests_dir.to_str().unwrap())

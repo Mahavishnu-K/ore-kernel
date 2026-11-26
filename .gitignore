@@ -2,6 +2,7 @@
 /.tmp_build/
 
 *.token
+*.env
 *.gguf
 *.safetensors
 *.xml

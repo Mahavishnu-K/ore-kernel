@@ -87,6 +87,19 @@ impl AppRegistry {
                     continue;
                 }
 
+                for rule in &manifest.network.rules {
+                    for name in rule.secret_names() {
+                        if crate::sandbox::net::secrets::lookup(&name).is_none() {
+                            kprintln!(
+                                "-> [SECURITY WARNING] Agent '{}': rule '{}' needs {}, which is not set. Requests that need it will be refused.",
+                                manifest.app_id,
+                                rule.domain,
+                                name
+                            );
+                        }
+                    }
+                }
+
                 kprintln!("-> [REGISTRY] Verified & Loaded App: {}", manifest.app_id);
                 apps.insert(manifest.app_id.clone(), manifest);
             }
@@ -130,5 +143,35 @@ mod tests {
         assert_eq!(registry.list_apps().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_rules_parse_with_and_without_inject_headers() {
+        let manifest: AppManifest = toml::from_str(
+            r#"
+            app_id = "a"
+            description = ""
+            version = "1"
+            [network]
+            network_enabled = true
+            allow_localhost_access = false
+            [[network.rules]]
+            domain = "old.example.com"
+            allowed_methods = ["GET"]
+            allowed_paths = ["*"]
+            [[network.rules]]
+            domain = "api.stripe.com"
+            allowed_methods = ["GET", "POST"]
+            allowed_paths = ["/v1/*"]
+            inject_headers = { Authorization = "Bearer ${ORE_SECRET_STRIPE}" }
+            "#,
+        )
+        .unwrap();
+        assert!(manifest.network.rules[0].inject_headers.is_empty());
+        assert_eq!(
+            manifest.network.rules[1].inject_headers["Authorization"],
+            "Bearer ${ORE_SECRET_STRIPE}"
+        );
+        assert!(manifest.validate().is_ok());
     }
 }

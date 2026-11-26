@@ -248,7 +248,7 @@ pub fn register_ore_fetch(
                 return -1;
             }
 
-            if let Err((code, msg)) = crate::sandbox::net::fetch::check_egress(
+            if let Err((code, msg)) = crate::sandbox::net::fetch::preflight(
                 &method,
                 &parsed_url,
                 localhost_access,
