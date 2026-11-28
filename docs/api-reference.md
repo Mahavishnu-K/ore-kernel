@@ -227,7 +227,7 @@ Materializes and runs dynamic Python, JavaScript, or TypeScript scripts inside t
 - **Pure TypeScript Fast-Path:** TypeScript (`"ts"` or `"typescript"`) with no external npm packages is transpiled on the fly via `esbuild` in a staging directory (`_transpile_ts`) with zero installation latency.
 - **Smart NPM Package Caching:** Package dependencies (`dependencies: ["lodash", "zod"]`) are sorted, SHA-256 hashed, and cached in `cache/npm/<hash>/`. Cache hits completely bypass `npm install` and bundle directly.
 - **Top-Level Await Safeguard:** Script bodies are wrapped in an async error boundary that safely captures top-level `await` and routes unhandled promise rejections to STDERR.
-- **Dual Network Access:** Sandboxed scripts can perform egress HTTP requests either via standard language libraries (`requests`, `httpx`, `fetch`, `axios`) routed through the kernel's Layer 7 portal, or directly via native C host extensions (`import _ore; _ore.fetch(...)` in Python; `globalThis.__ore__.fetch(...)` in JS/TS) without file polling. See [`guests/README.md`](../guests/README.md).
+- **Network Access:** Sandboxed scripts make HTTP requests with their usual libraries (`requests`, `httpx`, `urllib` in Python; `fetch`, `http`, `axios` in JS/TS). The runtime shims send each one through the native host bridge (`_ore` / `__ore__`) to the kernel's `ore::fetch` host syscalls, which apply the agent's `[[network.rules]]` and any `inject_headers` credentials. Scripts can also call the bridge directly: `import _ore; _ore.fetch(...)` in Python, `globalThis.__ore__.fetch(...)` in JS/TS. See [`guests/README.md`](../guests/README.md).
 
 ```bash
 curl -X POST \

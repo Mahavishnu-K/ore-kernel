@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Credential injection** (`inject_headers` in `[[network.rules]]`): the kernel adds API keys to agents' outbound requests on the host side, so agents call private APIs without ever holding a key. Example: `inject_headers = { Authorization = "Bearer ${ORE_SECRET_STRIPE}" }`.
   - **Where secrets come from:** `ORE_SECRET_*` environment variables or `<ore_dir>/secrets.env`. Manifests can only reference `ORE_SECRET_*` names.
-  - **Which paths it covers:** `ore::fetch`, `ore::fetch_async`, the Python/JS network portal, and `/net/fetch`.
+  - **Which paths it covers:** `ore::fetch` and `ore::fetch_async` (which carry all sandboxed Python/JS HTTP), and `/net/fetch`.
   - **Safeguards:**
     - credentials come only from the first rule matching host + method + path, and never from a `"*"` rule;
     - HTTPS only (or loopback with `allow_localhost_access`);
@@ -75,12 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ore-common` Workspace Crate**: Introduced a dedicated lightweight shared foundation library across `ore-core`, `ore-server`, and `ore-cli`. Centralizes protocol DTOs (`protocol.rs`), typed AppManifest schemas and validation (`manifest.rs`), system configurations (`config.rs`), canonical paths (`paths.rs`), global constants (`constants.rs`), and ANSI text length utilities (`text.rs`), completely eliminating code duplication and compile-time drift with zero runtime bloat.
 - **Modular Sandbox Subsystem (`ore-core/src/sandbox/`)**: Deconstructed the 1,000+ line monolithic `sandbox.rs` into a clean, production-grade modular subsystem:
   - `params.rs`: Data contracts (`ExecuteParams`, `OreResponseMeta`).
-  - `state.rs`: `OreSandboxState` and RAII Drop guards (`TempDirGuard` for ephemeral cleanup, `ThreadJoinGuard` for atomic portal thread termination).
+  - `state.rs`: `OreSandboxState` and RAII Drop guards (`TempDirGuard` for ephemeral cleanup, `ThreadJoinGuard` for joining the crypto portal thread).
   - `cache.rs`: Ahead-Of-Time (`.cwasm`) compiler, timestamp validator, and zero-RAM `mmap` loader.
   - `vfs.rs`: Capability-based directory mounting, UNC prefix sanitization, and QuickJS standard library polyfill mounts.
-  - `shims.rs`: Syscall host function bindings (`ore::fetch`), WasmEdge dynamic shadowing (`sock_accept`), and indirect OS routing table initialization.
-  - `portals/`: Decoupled background IPC daemons for hardware crypto (`crypto.rs`) and concurrent Layer 7 network watching (`network.rs`).
-  - `net/`: Standalone Layer 7 egress proxy engine (`fetch.rs`).
+  - `shims.rs`: Syscall host function bindings (`ore::fetch`, `ore::fetch_async`) and indirect OS routing table initialization.
+  - `portals/`: Background IPC daemon for hardware crypto (`crypto.rs`).
+  - `net/`: Standalone Layer 7 egress proxy engine (`fetch.rs`) and credential-injection secrets (`secrets.rs`).
 - **JavaScript/TypeScript Execution Safeguard**: Added `wrap_tla_with_error_boundary` in `ore-server/src/execution/script.rs` to automatically enclose autonomous script bodies inside Top-Level Await promise handlers with clean unhandled rejection routing to STDERR.
 ### Changed
 - **Nomenclature Standardization**: Standardized capitalization of "Ore" across documentation, crate descriptions (`Cargo.toml` in `ore-cli`, `ore-common`, `ore-sys`), code comments, and example files.
@@ -117,6 +117,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - None yet.
 
 ### Removed
+- **File-based network portal** (`ore-core/src/sandbox/portals/network.rs` and `/ore_tmp/.ore_network/`). Sandboxed scripts reach the network only through the native host bridge:
+  - **Python:** the kernel's preamble (`bootstrap.py`) sends `requests`, `httpx` and `urllib` through `_ore.fetch`, and `httpx.AsyncClient` through `_ore.fetch_async`.
+  - **JavaScript:** the `http.js` polyfill sends `fetch`, `http` / `https`, `node-fetch` and `axios` through `__ore__`.
+
+  Requests no longer go through request files that a kernel thread polls, and every request gets the same egress checks and credential injection. **Requires runtimes built from `guests/`:** an older runtime without `_ore` / `__ore__` fails network calls with an explicit error.
+- **`sock_accept` shadowing** for WasmEdge-built modules. Imports the kernel doesn't provide are still stubbed by `define_unknown_imports_as_traps`, so such modules load and only trap if they call the function.
 - `DashMap` and manual `cache_key` tracking from the Sandbox AOT Cache. Tool cache state is now entirely managed via OS File Metadata, maximizing performance and concurrency without RAM bloat.
 
 ### Fixed

@@ -1,6 +1,6 @@
 # Zero-Trust WASM Sandbox & Execution Engine
 
-> Modular execution (Tool, Script, Shell), AOT Zero-RAM caching (`.cwasm`), Layer 7 Network Portal, and Capability-Based VFS.
+> Modular execution (Tool, Script, Shell), AOT Zero-RAM caching (`.cwasm`), Layer 7 egress through the `ore::fetch` host syscalls, and Capability-Based VFS.
 
 **Source:** [`ore-core/src/sandbox/`](../../ore-core/src/sandbox/) · [`ore-server/src/execution/`](../../ore-server/src/execution/)
 
@@ -45,7 +45,7 @@ POST /execute
 │ · Capability-based VFS (/workspace, /ore_tmp)│
 │ · AOT Zero-RAM Caching (.cwasm mmap)         │
 │ · CPU Fuel Limits (max_cpu_instructions)     │
-│ · Network Portal (Layer 7 Egress Proxy)      │
+│ · Egress Proxy (ore::fetch host syscalls)    │
 │ · Crypto Portal (Host Hardware Pipes)        │
 └──────────────────────────────────────────────┘
 ```
@@ -90,20 +90,19 @@ ore-core/src/sandbox/
 ├── state.rs             # OreSandboxState + RAII guards (TempDirGuard, ThreadJoinGuard)
 ├── cache.rs             # Ahead-Of-Time (.cwasm) compiler, timestamp validator & mmap loader
 ├── vfs.rs               # WASI VFS configuration, UNC sanitization & capability mounts
-├── shims.rs             # Host syscalls (ore::fetch, ore::fetch_async), dynamic shadowing (sock_accept) & OS table
+├── shims.rs             # Host syscalls (ore::fetch, ore::fetch_async) & OS table
 │                        # (the ore-ld linker in ore-core/src/linker/ is registered here too)
-├── portals/             # Concurrent VFS background daemons
-│   ├── mod.rs           # Portal daemon coordinator (start_all)
-│   ├── crypto.rs        # Dedicated .ore_crypto portal (atomic req.bin / res.bin loop)
-│   └── network.rs       # Concurrent .ore_network watcher (req_*.json / res_*.bin)
+├── portals/             # Concurrent VFS background daemon
+│   ├── mod.rs           # Portal coordinator (start_all)
+│   └── crypto.rs        # Dedicated .ore_crypto portal (atomic req.bin / res.bin loop)
 └── net/                 # Layer 7 Egress Network Engine
     ├── mod.rs           # Network exports
-    └── fetch.rs         # execute_ore_fetch (domain/method whitelist, streaming, cookies)
+    ├── fetch.rs         # execute_ore_fetch (egress rules, credential injection, streaming, cookies)
+    └── secrets.rs       # ORE_SECRET_* lookup for credential injection (env vars, secrets.env)
 ```
 
-- **RAII Resource Management**: `TempDirGuard` guarantees automatic deletion of ephemeral directories (`~/.ore/tmp/<exec_id>`) upon task completion, traps, or panics. `ThreadJoinGuard` ensures background portal threads gracefully terminate and join.
-- **Dynamic Shadowing**: Legacy socket calls expected by interpreters (such as QuickJS `sock_accept`) are shadowed via `linker.allow_shadowing(true)` and cleanly stubbed to `ENOSYS`.
-- **Trap Defense**: `linker.define_unknown_imports_as_traps(&module)` ensures unexpected third-party imports halt safely instead of failing VM instantiation.
+- **RAII Resource Management**: `TempDirGuard` guarantees automatic deletion of ephemeral directories (`~/.ore/tmp/<exec_id>`) upon task completion, traps, or panics. `ThreadJoinGuard` ensures the background crypto portal thread terminates and joins.
+- **Trap Defense**: `linker.define_unknown_imports_as_traps(&module)` gives every import the kernel doesn't provide (for example a socket function some toolchains still import) a stub that traps only if it's called. The module still instantiates, and a call fails safely instead of reaching the host.
 
 ---
 
@@ -111,14 +110,21 @@ ore-core/src/sandbox/
 
 To allow modern Python and JavaScript packages to run inside pure WASI without native sockets:
 
+Both shims send HTTP through the native host bridge compiled into the guest runtimes (`_ore` in Python, `globalThis.__ore__` in JavaScript; see [`guests/`](../../guests/README.md)). Each call goes straight to the kernel's `ore::fetch` / `ore::fetch_async` host functions: nothing is written to request files, and no kernel thread watches for them. A runtime built without the bridge fails a request with an explicit error (`_ore` / `__ore__` missing) rather than hanging.
+
 ### JavaScript CommonJS Shim (`shims/javascript/commonjs.js`)
 - Injects standard Node.js globals: `process`, `Buffer`, `fetch`, `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `URL`, `setImmediate`.
 - Implements a universal CommonJS `require()` bridge mapping module imports to `/modules/<name>.js`.
 - Provides an empty proxy fallback for unsupported optional built-ins (`cluster`, `tty`) so imports never freeze execution.
+- The global `fetch`, and `http` / `https` / `node-fetch` (which `axios` uses), come from the `http.js` polyfill in `/modules`:
+  - `fetch()` calls `__ore__.fetchAsync` and resolves once the response metadata arrives;
+  - `fetchSync()` calls `__ore__.fetch`, which returns when the whole body is on disk.
 
 ### Python WASI Bootstrap Shim (`shims/python/bootstrap.py`)
 - **WASI Asyncio Event Loop**: Implements `WasiEventLoop` and `WasiSelector` bypassing missing `socketpair` calls, utilizing non-blocking `time.sleep` poll hooks that suspend the VM without burning CPU instructions.
-- **Transparent `requests` & `httpx` Polyfills**: Shims `requests.get()`, `requests.post()`, `requests.Session()`, `httpx.get()`, `httpx.post()`, and `httpx.Client()` directly into the Ore Network Portal.
+- **Transparent `requests`, `httpx` & `urllib` Polyfills:** the calls map onto the native bridge:
+  - `_ore.fetch`, which blocks until the response is on disk, serves `requests.get()` / `post()` / `Session()`, `httpx.get()` / `post()` / `Client()` and `urllib.request.urlopen()`;
+  - `_ore.fetch_async`, which returns immediately, serves `httpx.AsyncClient()`. The response is ready once its `<filename>.meta` appears.
 - **HTTP Metadata & Headers**: Implements `CaseInsensitiveDict` for headers, cookie jar persistence, and `ORE_Response` streaming.
 
 ---
@@ -140,45 +146,55 @@ Subsequent Executions (Cache Hit)                                  ▼
 
 ---
 
-## Layer 7 Network Portal & Egress Firewall
+## Layer 7 Egress Proxy & Firewall
 
-The sandbox has **zero raw TCP/UDP socket access**. Outbound HTTP traffic is strictly checked against manifest `[[network.rules]]` through two complementary channels:
+The sandbox has **zero raw TCP/UDP socket access**. Every outbound HTTP request from a guest goes through one channel, the `ore::fetch` / `ore::fetch_async` host syscalls, and is checked against the manifest's `[[network.rules]]`:
 
-1. **Direct WASM Host Syscalls (`ore::fetch`, `ore::fetch_async`)**: Instant trap-based execution without file-polling overhead, used by native C bridges (`_ore`, `__ore__`) and compiled WASM tools.
-2. **Asynchronous File-based Portal (`.ore_network/`)**: High-level drop-in compatibility for un-ported Python/JS libraries (`requests`, `httpx`, `fetch`, `axios`).
+- **Language libraries:** Python's `requests` / `httpx` / `urllib` and JavaScript's `fetch` / `http` / `axios` reach the syscalls through the runtime shims and the native bridges (`_ore`, `__ore__`).
+- **Compiled tools:** these import `ore::fetch` directly.
+
+Agents running *outside* the sandbox get the same policy through `POST /net/fetch`, which calls the same `execute_ore_fetch`.
 
 ```text
-WASM Guest (Direct Syscall or Language Shim)
+WASM Guest
+  requests / httpx / urllib ──▶ _ore.fetch / _ore.fetch_async          (Python bridge)
+  fetch / http / axios      ──▶ __ore__.fetch / __ore__.fetchAsync     (JS bridge)
+  compiled tools            ──▶ import "ore" "fetch" / "fetch_async"
        │
-       ├──────────────────────────────────────────────────────┐
-       │ (1) Direct Host Syscall: ore::fetch / fetch_async   │ (2) Language Shim File Portal
-       ▼                                                      ▼
-┌──────────────────────────────────────────────┐       ┌──────────────────────────────────────────────┐
-│ Host Linker Shims (ore-core/src/sandbox/     │       │ Background Network Watcher (portals/         │
-│ shims.rs)                                    │       │ network.rs)                                  │
-│ · Bounds-checked read_mem_bytes/string       │       │ · Watch .ore_network/req_<id>.json           │
-│ · Validate headers JSON: parse_headers_json  │       │ · Parse method, url, headers, body           │
-└──────────────────────┬───────────────────────┘       └──────────────────────┬───────────────────────┘
-                       │                                                      │
-                       └──────────────────────┬───────────────────────────────┘
-                                              ▼
-                               ┌──────────────────────────────────────────────┐
-                               │ check_egress() (sandbox/net/fetch.rs)        │
-                               │ · Protocol: http / https only                │
-                               │ · Localhost block (127.0.0.1, 169.254.x, etc)│
-                               │ · Domain match (manifest rule or "*")        │
-                               │ · Method match (GET, POST, etc.)             │
-                               │ · Path match (glob / prefix / exact)         │
-                               └──────────────────────┬───────────────────────┘
-                                                      │
-                                                      ▼
-                               ┌──────────────────────────────────────────────┐
-                               │ HTTP Execution (reqwest, 60s timeout)        │
-                               │ · Redirects re-checked via check_egress()    │
-                               │ · Stream response body directly to /ore_tmp  │
-                               │ · Write res.bin + res.meta (or .done)        │
-                               └──────────────────────────────────────────────┘
+       ▼
+┌──────────────────────────────────────────────┐
+│ Host syscalls (ore-core/src/sandbox/shims.rs)│
+│ · Bounds-checked read_mem_bytes/string       │
+│ · Validate headers JSON: parse_headers_json  │
+│ · fetch_async: preflight, then a worker      │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ check_egress() (sandbox/net/fetch.rs)        │
+│ · Protocol: http / https only                │
+│ · Localhost block (127.0.0.1, 169.254.x, etc)│
+│ · Domain match (manifest rule or "*")        │
+│ · Method match (GET, POST, etc.)             │
+│ · Path match (glob / prefix / exact)         │
+│ · Returns the allowing rule                  │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ Credential injection (rule's inject_headers) │
+│ · ORE_SECRET_* resolved on the host          │
+│ · https only; guest header of same name drop │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ HTTP Execution (reqwest, 60s timeout)        │
+│ · Redirects re-checked via check_egress()    │
+│ · Injected secrets scrubbed from response    │
+│ · Stream body to /ore_tmp/<filename>         │
+│ · Write <filename>.meta, then .done          │
+└──────────────────────────────────────────────┘
 ```
+
+Credential injection is described in [Security Model → Layer 7](../security-model.md#layer-7-egress-network-proxy) and [Manifest Reference](../manifest-reference.md#credential-injection-inject_headers).
 
 ### Direct Host Syscalls (`ore-core/src/sandbox/shims.rs`)
 
@@ -205,8 +221,8 @@ extern int ore_fetch_async(
 );
 ```
 
-- **`ore_fetch` (Synchronous)**: Blocks the guest thread while the host executes the request and streams the response body to `/ore_tmp/<filename>`. Returns the HTTP status code (`200`..`599`) or negative error code on firewall denial.
-- **`ore_fetch_async` (Asynchronous)**: Immediately queues the request on a background OS thread and returns `0`. The background thread streams metadata to `/ore_tmp/<filename>.meta` upon receipt of HTTP response headers and writes `/ore_tmp/<filename>.done` when transmission completes (or writes a 502 sentinel on failure).
+- **`ore_fetch` (Synchronous)**: Blocks the guest thread while the host executes the request. When it returns, the response body is in `/ore_tmp/<filename>`, the status, headers and cookies are in `/ore_tmp/<filename>.meta`, and `/ore_tmp/<filename>.done` holds `ok`. Returns the HTTP status code (`200`..`599`) or a negative error code.
+- **`ore_fetch_async` (Asynchronous)**: Runs every check that happens before sending (egress rules, credentials, transport) synchronously, so a refusal comes back as its real code. Then it queues the request on a background OS thread and returns `0`. The thread writes `/ore_tmp/<filename>.meta` when the response headers arrive, and `/ore_tmp/<filename>.done` when the body is complete. If the request fails after being queued, `.done` holds `error:<message>` and the metadata reports a 502.
 - **Linear Memory Safety**: All pointer/length pairs are validated via `read_mem_bytes` and `read_mem_string`. If `ptr + len` exceeds the guest's allocated WebAssembly memory, or if the headers JSON is malformed, the call fails immediately with `-1`.
 
 | Return Code | Meaning |
@@ -217,6 +233,7 @@ extern int ore_fetch_async(
 | `-2` | Disallowed HTTP method for this domain |
 | `-3` | HTTP transport failure (connection error, timeout, aborted stream) |
 | `-4` | Failed to write response file to VFS |
+| `-6` | A credential the allowing rule injects (`inject_headers`) isn't configured on the kernel host |
 
 ### Key Security Guarantees
 - **No Direct Socket Access**: Guest tools cannot establish raw socket connections, scan ports, or bypass firewalls.

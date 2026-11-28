@@ -200,7 +200,12 @@ The sandbox has **no raw TCP/UDP access**. Outbound HTTP is routed through the k
 3. **Redirects are re-checked.** Every redirect hop (up to 10) goes through the same domain, method, path, and local-address checks. A whitelisted host can't bounce a request to a forbidden one.
 4. **Path traversal protection.** Download file names containing `/`, `\`, or `..` are rejected.
 5. **Streamed responses.** Bodies are streamed to `/ore_tmp` on disk rather than buffered in RAM.
-6. **Runtime shims.** The Node.js (`commonjs.js`) and Python (`bootstrap.py`) shims route `fetch`, `requests`, and `httpx` through the proxy.
+6. **One path for every request.** Sandboxed HTTP reaches the proxy only through the `ore::fetch` / `ore::fetch_async` host syscalls:
+   - the Python preamble (`bootstrap.py`) maps `requests`, `httpx` and `urllib` onto them through the `_ore` bridge;
+   - the JS `http.js` polyfill maps `fetch`, `http` and `axios` onto them through `__ore__`;
+   - compiled tools import them directly.
+
+   There's no file-based side channel, so every request gets the same checks above.
 7. **Credential injection.** A rule's `inject_headers` (for example `Authorization = "Bearer ${ORE_SECRET_STRIPE}"`) are resolved on the kernel host and added to requests that rule allows. The key never enters the sandbox, the agent's environment, or its files. The proxy enforces these rules:
    - **Bound to one rule:** only the first rule matching host, method, and path contributes headers, and a `"*"` domain rule can't carry any.
    - **Kernel secrets only:** only `ORE_SECRET_*` names can be referenced, so a downloaded manifest can't name the kernel's other environment variables.

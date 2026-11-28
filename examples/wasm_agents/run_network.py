@@ -7,7 +7,7 @@ from ore_client import OreClient
 def main():
     ore = OreClient()
     print("==================================================")
-    print("  ORE KERNEL :: PYTHON NETWORK PORTAL TEST")
+    print("  ORE KERNEL :: PYTHON NETWORK TEST")
     print("==================================================\n")
     
     print("[*] Sending Python networking payload to ORE Kernel...")
@@ -136,7 +136,7 @@ def main():
         print(f"    {line}")
 
     print("\n==================================================")
-    print("  ORE KERNEL :: JAVASCRIPT NETWORK PORTAL TEST")
+    print("  ORE KERNEL :: JAVASCRIPT NETWORK TEST")
     print("==================================================\n")
     
     print("[*] Sending JavaScript networking payload to ORE Kernel...")

@@ -42,7 +42,7 @@ ore-system/
 ├── ore-common/     Shared foundation crate (protocol DTOs, paths, constants, manifest schema)
 ├── ore-core/       Kernel logic (Cognitive MMU, sandbox, firewall, multi-tenant scheduler, wasmtime runtime)
 │   ├── ipc/        Message Bus + Cognitive MMU (hybrid search, CoW pipes, Modes A/B/C, persistence)
-│   ├── sandbox/    Modular Zero-Trust WASM Sandbox (AOT, VFS, Layer 7 network proxy, portals)
+│   ├── sandbox/    Modular Zero-Trust WASM Sandbox (AOT, VFS, Layer 7 network proxy, crypto portal)
 │   └── linker/     ore-ld: WebAssembly Dynamic Linker & Memory Fusion Engine
 ├── ore-server/     Axum HTTP daemon (routes, auth middleware, state)
 │   ├── execution/  Modular Execution Engine (Tool, Script, Shell dispatch)

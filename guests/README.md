@@ -62,7 +62,12 @@ Both host functions take `(method, url, headers, body, filename)` as pointer/len
 | Python | built-in module `_ore`: `_ore.fetch(...)`, `_ore.fetch_async(...)` | `python/_ore_module.c` |
 | JavaScript | global `__ore__`: `__ore__.fetch(...)`, `__ore__.fetchAsync(...)` | `quickjs/quickjs-ore.c` |
 
-**Current status:** the bridge is compiled into both runtimes, but Ore's own shims don't use it yet. The kernel's Python preamble (`ore-server/shims/python/bootstrap.py`) and the JS `http.js` polyfill still route `requests`/`httpx`/`urllib`/`fetch` through the file-based network portal (`/ore_tmp/.ore_network/`). Python and TypeScript SDKs that wrap the bridge (`ore-sdk`, `@ore/sdk`) are on the [ROADMAP](../ROADMAP.md).
+**Who uses it:** the bridge is the only way sandboxed scripts reach the network. The kernel's former file-based network portal (`/ore_tmp/.ore_network/`) has been removed.
+- **Python:** the kernel's preamble (`ore-server/shims/python/bootstrap.py`) sends `requests`, `httpx` and `urllib` through `_ore.fetch`, and `httpx.AsyncClient` through `_ore.fetch_async`.
+- **JavaScript:** the `http.js` polyfill implements `fetch`, `http` / `https` and `node-fetch` (and so `axios`) on `__ore__.fetchAsync`, and `fetchSync` on `__ore__.fetch`.
+- **Old runtimes:** a runtime built without the bridge, from before `guests/`, fails a request with an explicit "`_ore` / `__ore__` missing" error. Use runtimes built from this folder.
+
+Python and TypeScript SDKs that wrap the bridge outside the sandbox (`ore-sdk`, `@ore/sdk`) are on the [ROADMAP](../ROADMAP.md).
 
 In JavaScript, arguments are passed as strings (UTF-8), so `__ore__` handles text and JSON bodies. Truly binary bodies would need `ArrayBuffer` support in `quickjs-ore.c`.
 
@@ -143,6 +148,7 @@ QuickJS-NG has no Node APIs. Its built-in modules are `qjs:std`, `qjs:os` and `q
 - The kernel rewrites a script's `import fs from 'fs'` (and `node:fs`, `require('fs')`) to `/modules/fs.js`, and prepends `ore-server/shims/javascript/commonjs.js`, which sets up `process`, `Buffer`, `fetch`, `require()` and other globals.
 - The polyfills import QuickJS-NG's modules by their real names (`qjs:std`, `qjs:os`) and each other by relative path. There are no bare specifiers.
 - QuickJS-NG has timers only on `qjs:os`, so `_host_timers.js` installs Node-compatible global `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval`, and every polyfill that uses timers imports it. It schedules all timers itself on a single QuickJS timer, armed only while a ref'd timer is pending, so `unref()` works as in Node: the script ends when only unref'd timers remain. Due timers fire in deadline and creation order, with promise callbacks running in between (Node 11+ ordering).
+- `fetch`, `http` / `https` and `node-fetch` (`http.js`) call the native bridge (`__ore__.fetchAsync` / `__ore__.fetch`) and read the response from `/ore_tmp/<filename>` and its `.meta`.
 - `crypto.createHash` and similar run in the kernel through the crypto portal (`/ore_tmp/.ore_crypto/`); QuickJS-NG has no crypto.
 
 **Release them together.** `ore pull system-js` installs `system-js.wasm` and the `modules/` folder from the same GitHub release. The polyfills need QuickJS-NG (`qjs:std`), and the runtime needs these polyfills, so always publish both.

@@ -188,7 +188,7 @@ Execute on host OS (UNSAFE)            Resolve AOT .cwasm or compile
 Return stdout/stderr                   Mount VFS (/workspace, /ore_tmp)
                                        Inject Shims (CommonJS / Python)
                                        Spawn blocking thread in WasmSandbox
-                                       Monitor Layer 7 Network Portal
+                                       Route HTTP via ore::fetch (Layer 7)
                                        Enforce max_cpu_instructions fuel
                                        Capture stdout/stderr (10 MiB each)
                                        Classify exit / trap by error type
@@ -228,9 +228,9 @@ ore-system/
 │   │   ├── state.rs         Master sandbox state & RAII Drop guards (TempDirGuard, ThreadJoinGuard)
 │   │   ├── cache.rs         AOT (.cwasm) compiler, metadata timestamp validator & mmap loader
 │   │   ├── vfs.rs           WASI capability directory mounting & UNC path sanitization
-│   │   ├── shims.rs         Host syscalls (ore::fetch, ore::fetch_async), WasmEdge sock_accept shadowing & OS table
-│   │   ├── portals/         Concurrent VFS IPC daemons (crypto.rs, network.rs)
-│   │   └── net/             Layer 7 Egress Network Engine (fetch.rs)
+│   │   ├── shims.rs         Host syscalls (ore::fetch, ore::fetch_async) & OS table
+│   │   ├── portals/         Concurrent VFS IPC daemon (crypto.rs)
+│   │   └── net/             Layer 7 Egress Network Engine (fetch.rs, secrets.rs)
 │   ├── crypto.rs            VFS-mapped hardware cryptographic subsystem
 │   ├── linker/              WebAssembly Dynamic Linker (ore-ld)
 │   │   ├── mod.rs           Linker entrypoint
