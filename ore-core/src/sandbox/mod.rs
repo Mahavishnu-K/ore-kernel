@@ -47,8 +47,8 @@ impl WasmSandbox {
         // Setup VFS directories & TempDirGuard
         let (host_tmp_dir, _cleanup_guard) = vfs::setup_tmp_directory()?;
 
-        // Start Background IPC Portals (Crypto & Network)
-        let _portal_guard = portals::start_all(&host_tmp_dir, &params)?;
+        // Start Background IPC Portal (Crypto)
+        let _portal_guard = portals::start_all(&host_tmp_dir)?;
 
         // Register Syscalls
         shims::register_ore_fetch(&mut linker, &host_tmp_dir, &params)?;

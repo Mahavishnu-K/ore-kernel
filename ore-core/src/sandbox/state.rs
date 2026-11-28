@@ -53,19 +53,16 @@ impl Drop for TempDirGuard {
 pub struct ThreadJoinGuard {
     pub stop: Arc<AtomicBool>,
     pub crypto_handle: Option<JoinHandle<()>>,
-    pub net_handle: Option<JoinHandle<()>>,
 }
 
 impl ThreadJoinGuard {
     pub fn new(
         stop: Arc<AtomicBool>,
         crypto_handle: Option<JoinHandle<()>>,
-        net_handle: Option<JoinHandle<()>>,
     ) -> Self {
         Self {
             stop,
             crypto_handle,
-            net_handle,
         }
     }
 }
@@ -74,9 +71,6 @@ impl Drop for ThreadJoinGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.crypto_handle.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.net_handle.take() {
             let _ = handle.join();
         }
     }

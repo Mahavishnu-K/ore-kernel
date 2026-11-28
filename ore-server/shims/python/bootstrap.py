@@ -1,5 +1,12 @@
 import sys, os, json, time, random, asyncio, urllib.parse, selectors
+import uuid
 from asyncio import events
+
+try:
+    import _ore
+    HAS_NATIVE_ORE = True
+except ImportError:
+    HAS_NATIVE_ORE = False
 
 # WASI ASYNCIO EVENT LOOP COMPATIBILITY SHIM (Bypasses socketpair completely)
 try:
@@ -90,7 +97,7 @@ class ORE_Network_Portal:
         data = kwargs.get('data', '')
         json_data = kwargs.get('json', None)
 
-        # 1. URL Query Parameter Serialization (params={'q': 'rust', 'page': 1})
+        # URL Query Parameter Serialization (params={'q': 'rust', 'page': 1})
         if kwargs.get('params'):
             params = kwargs['params']
             if isinstance(params, (dict, list, tuple)):
@@ -118,115 +125,83 @@ class ORE_Network_Portal:
             data = urllib.parse.urlencode(data)
             headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
 
-        req_id = f"{int(time.time())}_{random.randint(0, 1000000)}"
-        target_filename = f".ore_network/dl_{req_id}.bin"
-        req_payload = json.dumps({
-            "method": method.upper(),
-            "url": str(url),
-            "headers": headers,
-            "body": str(data) if data else "",
-            "filename": target_filename
-        })
+        req_id = uuid.uuid4().hex
+        filename = f"dl_{req_id}.bin"
+        headers_json = json.dumps(headers)
+        body_bytes = data.encode('utf-8') if isinstance(data, str) else (data or b"")
 
-        req_file = f'/ore_tmp/.ore_network/req_{req_id}.json'
-        res_file = f'/ore_tmp/.ore_network/res_{req_id}.bin'
-        meta_file = f'/ore_tmp/.ore_network/res_{req_id}.meta'
+        return method.upper(), str(url), headers_json, body_bytes, filename
 
-        return req_payload, req_file, res_file, meta_file, target_filename, str(url)
-
-    # Synchronous fetch
+    # Synchronous fetch: Used by requests.get(), requests.post(), urllib.request.urlopen()
     @staticmethod
     def fetch(method, url, **kwargs):
-        req_payload, req_file, res_file, meta_file, target_filename, resolved_url = ORE_Network_Portal._prepare_payload(method, url, kwargs)
+        method, resolved_url, headers_json, body_bytes, filename = ORE_Network_Portal._prepare_payload(method, url, kwargs)
 
-        with open(req_file, 'w') as f:
-            f.write(req_payload)
+        if HAS_NATIVE_ORE:
+            # Zero-polling Native Syscall (Halts VM, Ore fetches, returns status)
+            status_code = _ore.fetch(
+                method,
+                resolved_url,
+                headers_json,
+                body_bytes,
+                filename
+            )
 
-        attempts = 0
-        while attempts < 3000:
-            raw_res = None
-            try:
-                if os.path.exists(res_file) and os.path.getsize(res_file) > 0:
-                    with open(res_file, 'rb') as f:
-                        raw_res = f.read()
-                    try: os.remove(res_file)
-                    except Exception: pass
-            except (OSError, IOError):
-                pass
+            if status_code < 0:
+                raise Exception(f"Ore Firewall Blocked Request (Exit code: {status_code})")
 
-            if raw_res:
-                if raw_res[0:1] != b'0':
-                    raise Exception(f"ORE Firewall Blocked Request: {raw_res[1:].decode('utf-8', errors='ignore')}")
+            meta = {}
+            meta_file = f"/ore_tmp/{filename}.meta"
+            if os.path.exists(meta_file):
+                try:
+                    with open(meta_file, 'r', encoding='utf-8') as f:
+                        meta = json.loads(f.read())
+                except Exception:
+                    pass
+            meta.setdefault('status', status_code)
 
-                # Read response metadata packet (status, headers, cookies)
-                meta = {}
-                meta_attempts = 0
-                while meta_attempts < 200:
-                    try:
-                        if os.path.exists(meta_file):
-                            with open(meta_file, 'r', encoding='utf-8') as f:
-                                meta = json.loads(f.read())
-                            try: os.remove(meta_file)
-                            except Exception: pass
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.005)
-                    meta_attempts += 1
+            return ORE_Response(f"/ore_tmp/{filename}", resolved_url, meta)
 
-                return ORE_Response(f"/ore_tmp/{target_filename}", resolved_url, meta)
+        else:
+            # Fallback for old runtimes
+            raise RuntimeError("Ore Native Linker (_ore) missing in Python runtime.")
 
-            time.sleep(0.01)
-            attempts += 1
-
-        raise Exception(f"ORE Network Portal Timeout on {url}")
-
-    # Asynchronous fetch
+    # Asynchronous fetch: Used by httpx.AsyncClient()
     @staticmethod
     async def async_fetch(method, url, **kwargs):
-        req_payload, req_file, res_file, meta_file, target_filename, resolved_url = ORE_Network_Portal._prepare_payload(method, url, kwargs)
+        method, resolved_url, headers_json, body_bytes, filename = ORE_Network_Portal._prepare_payload(method, url, kwargs)
 
-        with open(req_file, 'w') as f:
-            f.write(req_payload)
+        if HAS_NATIVE_ORE:
+            # Non-blocking host trigger
+            status = _ore.fetch_async(
+                method,
+                resolved_url,
+                headers_json,
+                body_bytes,
+                filename
+            )
 
-        attempts = 0
-        while attempts < 3000:
-            raw_res = None
-            try:
-                if os.path.exists(res_file) and os.path.getsize(res_file) > 0:
-                    with open(res_file, 'rb') as f:
-                        raw_res = f.read()
-                    try: os.remove(res_file)
-                    except Exception: pass
-            except (OSError, IOError):
-                pass
+            if status < 0:
+                raise Exception(f"Ore Firewall Blocked Request (Exit code: {status})")
 
-            if raw_res:
-                if raw_res[0:1] != b'0':
-                    raise Exception(f"ORE Firewall Blocked Request: {raw_res[1:].decode('utf-8', errors='ignore')}")
-
-                # Read response metadata packet
-                meta = {}
-                meta_attempts = 0
-                while meta_attempts < 200:
+            # Await metadata file from host
+            meta_file = f"/ore_tmp/{filename}.meta"
+            meta = {}
+            attempts = 0
+            while attempts < 3000:
+                if os.path.exists(meta_file):
                     try:
-                        if os.path.exists(meta_file):
-                            with open(meta_file, 'r', encoding='utf-8') as f:
-                                meta = json.loads(f.read())
-                            try: os.remove(meta_file)
-                            except Exception: pass
-                            break
+                        with open(meta_file, 'r', encoding='utf-8') as f:
+                            meta = json.loads(f.read())
+                        break
                     except Exception:
                         pass
-                    await asyncio.sleep(0.005)
-                    meta_attempts += 1
+                await asyncio.sleep(0.005)
+                attempts += 1
 
-                return ORE_Response(f"/ore_tmp/{target_filename}", resolved_url, meta)
-
-            await asyncio.sleep(0.01)
-            attempts += 1
-
-        raise Exception(f"ORE Network Portal Timeout on {url}")
+            return ORE_Response(f"/ore_tmp/{filename}", resolved_url, meta)
+        else:
+            raise RuntimeError("Ore Native Linker (_ore) missing in Python runtime.")
 
 class ORE_HTTPError(Exception):
     """Base HTTP Error for all sandbox HTTP clients"""
@@ -259,7 +234,7 @@ class ORE_Response:
                     with open(self._done_path, 'r', encoding='utf-8', errors='ignore') as f:
                         content = f.read().strip()
                     if content.startswith('error:'):
-                        raise Exception(f"ORE Streaming Error: {content[6:]}")
+                        raise Exception(f"Ore Streaming Error: {content[6:]}")
                     return True
             except (OSError, IOError):
                 pass
