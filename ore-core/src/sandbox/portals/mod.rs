@@ -11,8 +11,5 @@ pub fn start_all(host_tmp_dir: &Path) -> Result<ThreadJoinGuard> {
 
     let crypto_handle = crypto::spawn_crypto_portal(host_tmp_dir, stop_signal.clone())?;
 
-    Ok(ThreadJoinGuard::new(
-        stop_signal,
-        Some(crypto_handle),
-    ))
+    Ok(ThreadJoinGuard::new(stop_signal, Some(crypto_handle)))
 }

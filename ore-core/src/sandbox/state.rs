@@ -56,10 +56,7 @@ pub struct ThreadJoinGuard {
 }
 
 impl ThreadJoinGuard {
-    pub fn new(
-        stop: Arc<AtomicBool>,
-        crypto_handle: Option<JoinHandle<()>>,
-    ) -> Self {
+    pub fn new(stop: Arc<AtomicBool>, crypto_handle: Option<JoinHandle<()>>) -> Self {
         Self {
             stop,
             crypto_handle,
