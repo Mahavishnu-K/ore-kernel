@@ -157,6 +157,7 @@ pub async fn run_manifest_wizard(app_id: &String, client: &Client) {
         "Network      (Egress Control)",
         "Execution    (WASM/Shell Sandbox)",
         "IPC          (Agent-to-Agent Swarm)",
+        "RPC          (Remote Procedure Calls & Actor Limits)",
     ];
 
     let selections = MultiSelect::new(
@@ -528,6 +529,58 @@ pub async fn run_manifest_wizard(app_id: &String, client: &Client) {
         manifest.ipc.allowed_semantic_pipes = parse_comma_list(&pipes);
         manifest.ipc.semantic_persistence = persistence;
         manifest.ipc.allow_time_decay = time_decay;
+    }
+
+    // --- 7. RPC ---
+    if selections.contains(&modules[6]) {
+        print_section_divider("7", "RPC (Remote Procedure Calls)");
+
+        let rpc_calls = CustomType::<u32>::new("Max RPC Calls per Second:")
+            .with_default(manifest.rpc_limits.max_rpc_calls_per_second)
+            .with_help_message("Token-bucket rate limit to prevent RPC flood attacks")
+            .with_render_config(theme)
+            .prompt()
+            .unwrap_or(manifest.rpc_limits.max_rpc_calls_per_second);
+
+        let rpc_bw = CustomType::<u32>::new("Max RPC Bandwidth (MB per Second):")
+            .with_default(manifest.rpc_limits.max_rpc_bandwidth_mb_per_second)
+            .with_help_message("Maximum binary data throughput allowed across the RPC memory bridge")
+            .with_render_config(theme)
+            .prompt()
+            .unwrap_or(manifest.rpc_limits.max_rpc_bandwidth_mb_per_second);
+
+        let rpc_concurrent = Text::new("Max Concurrent RPC Processes (\"auto\" or number):")
+            .with_default(&manifest.rpc_limits.max_concurrent_processes)
+            .with_help_message("\"auto\" scales to host CPU core count, or enter a number >= 1 (e.g., 8)")
+            .with_validator(|input: &str| {
+                let t = input.trim();
+                if t.eq_ignore_ascii_case("auto")
+                    || t.parse::<usize>().ok().is_some_and(|n| n >= 1)
+                {
+                    Ok(inquire::validator::Validation::Valid)
+                } else {
+                    Ok(inquire::validator::Validation::Invalid(
+                        "Must be \"auto\" or a positive integer >= 1 (e.g., 4, 8, 16)".into(),
+                    ))
+                }
+            })
+            .with_render_config(theme)
+            .prompt()
+            .unwrap_or_else(|_| manifest.rpc_limits.max_concurrent_processes.clone());
+
+        let rpc_idle_ttl = CustomType::<u64>::new(
+            "Stateful Actor Idle TTL (seconds) [0 = Pin in RAM forever]:",
+        )
+        .with_default(manifest.rpc_limits.actor_idle_ttl_secs)
+        .with_help_message("How long an idle Stateful Actor stays in RAM with an empty mailbox before GC")
+        .with_render_config(theme)
+        .prompt()
+        .unwrap_or(manifest.rpc_limits.actor_idle_ttl_secs);
+
+        manifest.rpc_limits.max_rpc_calls_per_second = rpc_calls;
+        manifest.rpc_limits.max_rpc_bandwidth_mb_per_second = rpc_bw;
+        manifest.rpc_limits.max_concurrent_processes = rpc_concurrent.trim().to_lowercase();
+        manifest.rpc_limits.actor_idle_ttl_secs = rpc_idle_ttl;
     }
 
     // Validate in-memory manifest before writing
