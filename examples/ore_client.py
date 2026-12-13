@@ -268,6 +268,50 @@ class OreClient:
         )
         return r.text
 
+    # ORE-RPC: Binary Memcpy & Stateful Actors
+    def rpc(
+        self,
+        app_id: str,
+        tool_or_uri: str,
+        func_name: str,
+        payload: bytes = b"",
+    ) -> bytes:
+        """POST /rpc - Invokes an ORE-RPC function on a Stateless Tool or Stateful Actor URI."""
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/octet-stream",
+            "X-App-ID": app_id,
+            "X-Func-Name": func_name,
+        }
+        if tool_or_uri.startswith("ore://"):
+            headers["X-Resource-URI"] = tool_or_uri
+        else:
+            headers["X-Tool-Name"] = tool_or_uri.removesuffix(".wasm")
+
+        r = requests.post(f"{self.base_url}/rpc", data=payload, headers=headers)
+        r.raise_for_status()
+        return r.content
+
+    def rpc_spawn(self, app_id: str, tool_name: str) -> str:
+        """POST /rpc/spawn - Spawns a persistent Stateful Actor in RAM and returns its CapabilityUri."""
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "X-App-ID": app_id,
+            "X-Tool-Name": tool_name.removesuffix(".wasm"),
+        }
+        r = requests.post(f"{self.base_url}/rpc/spawn", headers=headers)
+        r.raise_for_status()
+        return r.text.strip()
+
+    def rpc_close(self, uri_or_id: str) -> str:
+        """DELETE /rpc/res/:id - Fast-path RAII drop to close a Stateful Actor."""
+        res_id = uri_or_id.split("/res/")[-1] if "/res/" in uri_or_id else uri_or_id
+        r = requests.delete(f"{self.base_url}/rpc/res/{res_id}", headers=self.headers)
+        r.raise_for_status()
+        return r.text
+
 # ─── CLI Quick Test ──────────────────────────────────────────────
 
 if __name__ == "__main__":

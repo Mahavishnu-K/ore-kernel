@@ -1,5 +1,23 @@
 #include "quickjs-ore.h"
 #include <string.h>
+#include <stdint.h>
+#include <string.h>
+
+// Exported Guest Allocators for ORE-RPC Hardware Memcpy
+__attribute__((export_name("ore_alloc"), visibility("default")))
+uint32_t ore_alloc(uint32_t size) {
+    if (size == 0) return 0;
+    void* ptr = malloc((size_t)size);
+    return (uint32_t)(uintptr_t)ptr;
+}
+
+__attribute__((export_name("ore_free"), visibility("default")))
+void ore_free(uint32_t ptr, uint32_t size) {
+    (void)size;
+    if (ptr != 0) {
+        free((void*)(uintptr_t)ptr);
+    }
+}
 
 // Raw 10-parameter WebAssembly Host Imports from ORE Kernel (shims.rs)
 __attribute__((import_module("ore"), import_name("fetch")))
@@ -18,6 +36,30 @@ extern int ore_fetch_async(
     const char* headers_ptr, int headers_len,
     const char* body_ptr, int body_len,
     const char* filename_ptr, int filename_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_call")))
+extern uint64_t host_ore_rpc_call(
+    const char* target_ptr, uint32_t target_len,
+    const char* func_ptr, uint32_t func_len,
+    const uint8_t* data_ptr, uint32_t data_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_spawn")))
+extern uint64_t host_ore_rpc_spawn(
+    const char* tool_ptr, uint32_t tool_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_close")))
+extern int32_t host_ore_rpc_close(
+    const char* uri_ptr, uint32_t uri_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_parallel")))
+extern uint64_t host_ore_rpc_parallel(
+    const char* target_ptr, uint32_t target_len,
+    const char* func_ptr, uint32_t func_len,
+    const uint8_t* batch_ptr, uint32_t batch_len
 );
 
 // Synchronous Bridge Function: __ore__.fetch(method, url, headers, body, filename)
@@ -101,6 +143,131 @@ static JSValue js_ore_fetch_async(JSContext *ctx, JSValueConst this_val, int arg
     return JS_NewInt32(ctx, res);
 }
 
+// __ore__.rpcCall(target, func, payload) -> ArrayBuffer
+static JSValue js_ore_rpc_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 3) {
+        return JS_ThrowTypeError(ctx, "__ore__.rpcCall requires 3 arguments: (target, func, payload)");
+    }
+
+    size_t target_len = 0, func_len = 0, data_len = 0;
+    const char *target = JS_ToCStringLen(ctx, &target_len, argv[0]);
+    const char *func = JS_ToCStringLen(ctx, &func_len, argv[1]);
+    const char *cstr_to_free = NULL;
+    const uint8_t *data = js_extract_bytes(ctx, argv[2], &data_len, &cstr_to_free);
+
+    if (!target || !func || !data) {
+        if (target) JS_FreeCString(ctx, target);
+        if (func) JS_FreeCString(ctx, func);
+        if (cstr_to_free) JS_FreeCString(ctx, cstr_to_free);
+        return JS_ThrowTypeError(ctx, "Invalid arguments to __ore__.rpcCall");
+    }
+
+    uint64_t packed = host_ore_rpc_call(
+        target, (uint32_t)target_len,
+        func, (uint32_t)func_len,
+        data, (uint32_t)data_len
+    );
+
+    JS_FreeCString(ctx, target);
+    JS_FreeCString(ctx, func);
+    if (cstr_to_free) JS_FreeCString(ctx, cstr_to_free);
+
+    if (packed == 0) {
+        return JS_ThrowInternalError(ctx, "ORE-RPC call failed or was rate-limited by Kernel");
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    uint8_t *raw_ptr = (uint8_t*)(uintptr_t)out_ptr;
+
+    JSValue ab = JS_NewArrayBufferCopy(ctx, raw_ptr, (size_t)out_len);
+    ore_free(out_ptr, out_len);
+    return ab;
+}
+
+// __ore__.rpcSpawn(toolName) -> string ("ore://local/res/<uuid>")
+static JSValue js_ore_rpc_spawn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__ore__.rpcSpawn requires 1 argument: (toolName)");
+    }
+
+    size_t tool_len = 0;
+    const char *tool = JS_ToCStringLen(ctx, &tool_len, argv[0]);
+    if (!tool) return JS_EXCEPTION;
+
+    uint64_t packed = host_ore_rpc_spawn(tool, (uint32_t)tool_len);
+    JS_FreeCString(ctx, tool);
+
+    if (packed == 0) {
+        return JS_ThrowInternalError(ctx, "ORE-RPC failed to spawn Stateful Actor");
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    const char *raw_ptr = (const char*)(uintptr_t)out_ptr;
+
+    JSValue uri_str = JS_NewStringLen(ctx, raw_ptr, (size_t)out_len);
+    ore_free(out_ptr, out_len);
+    return uri_str;
+}
+
+// __ore__.rpcClose(uri) -> int
+static JSValue js_ore_rpc_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__ore__.rpcClose requires 1 argument: (uri)");
+    }
+
+    size_t uri_len = 0;
+    const char *uri = JS_ToCStringLen(ctx, &uri_len, argv[0]);
+    if (!uri) return JS_EXCEPTION;
+
+    int32_t res = host_ore_rpc_close(uri, (uint32_t)uri_len);
+    JS_FreeCString(ctx, uri);
+    return JS_NewInt32(ctx, res);
+}
+
+// __ore__.rpcParallel(target, func, packedBatchBuffer) -> ArrayBuffer
+static JSValue js_ore_rpc_parallel(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 3) {
+        return JS_ThrowTypeError(ctx, "__ore__.rpcParallel requires 3 arguments: (target, func, batchBuffer)");
+    }
+
+    size_t target_len = 0, func_len = 0, batch_len = 0;
+    const char *target = JS_ToCStringLen(ctx, &target_len, argv[0]);
+    const char *func = JS_ToCStringLen(ctx, &func_len, argv[1]);
+    const char *cstr_to_free = NULL;
+    const uint8_t *batch = js_extract_bytes(ctx, argv[2], &batch_len, &cstr_to_free);
+
+    if (!target || !func || !batch) {
+        if (target) JS_FreeCString(ctx, target);
+        if (func) JS_FreeCString(ctx, func);
+        if (cstr_to_free) JS_FreeCString(ctx, cstr_to_free);
+        return JS_ThrowTypeError(ctx, "Invalid arguments to __ore__.rpcParallel");
+    }
+
+    uint64_t packed = host_ore_rpc_parallel(
+        target, (uint32_t)target_len,
+        func, (uint32_t)func_len,
+        batch, (uint32_t)batch_len
+    );
+
+    JS_FreeCString(ctx, target);
+    JS_FreeCString(ctx, func);
+    if (cstr_to_free) JS_FreeCString(ctx, cstr_to_free);
+
+    if (packed == 0) {
+        return JS_ThrowInternalError(ctx, "ORE-RPC parallel call failed or was rate-limited");
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    uint8_t *raw_ptr = (uint8_t*)(uintptr_t)out_ptr;
+
+    JSValue ab = JS_NewArrayBufferCopy(ctx, raw_ptr, (size_t)out_len);
+    ore_free(out_ptr, out_len);
+    return ab;
+}
+
 // Inject globalThis.__ore__
 void js_init_ore_bridge(JSContext *ctx) {
     JSValue global_obj = JS_GetGlobalObject(ctx);
@@ -108,6 +275,10 @@ void js_init_ore_bridge(JSContext *ctx) {
 
     JS_SetPropertyStr(ctx, ore_obj, "fetch", JS_NewCFunction(ctx, js_ore_fetch, "fetch", 5));
     JS_SetPropertyStr(ctx, ore_obj, "fetchAsync", JS_NewCFunction(ctx, js_ore_fetch_async, "fetchAsync", 5));
+    JS_SetPropertyStr(ctx, ore_obj, "rpcCall", JS_NewCFunction(ctx, js_ore_rpc_call, "rpcCall", 3));
+    JS_SetPropertyStr(ctx, ore_obj, "rpcSpawn", JS_NewCFunction(ctx, js_ore_rpc_spawn, "rpcSpawn", 1));
+    JS_SetPropertyStr(ctx, ore_obj, "rpcClose", JS_NewCFunction(ctx, js_ore_rpc_close, "rpcClose", 1));
+    JS_SetPropertyStr(ctx, ore_obj, "rpcParallel", JS_NewCFunction(ctx, js_ore_rpc_parallel, "rpcParallel", 3));
     JS_SetPropertyStr(ctx, global_obj, "__ore__", ore_obj);
 
     JS_FreeValue(ctx, global_obj);

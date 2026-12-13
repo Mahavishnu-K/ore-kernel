@@ -1,6 +1,24 @@
 // _ore_module.c - Embedded directly into system-py.wasm
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+// Exported Guest Allocators for ORE-RPC Hardware Memcpy
+__attribute__((export_name("ore_alloc"), visibility("default")))
+uint32_t ore_alloc(uint32_t size) {
+    if (size == 0) return 0;
+    void* ptr = malloc((size_t)size);
+    return (uint32_t)(uintptr_t)ptr;
+}
+
+__attribute__((export_name("ore_free"), visibility("default")))
+void ore_free(uint32_t ptr, uint32_t size) {
+    (void)size;
+    if (ptr != 0) {
+        free((void*)(uintptr_t)ptr);
+    }
+}
 
 // Declare the raw WebAssembly Host Imports from Rust Kernel
 __attribute__((import_module("ore"), import_name("fetch")))
@@ -20,6 +38,32 @@ extern int ore_fetch_async(
     const char* body_ptr, int body_len,
     const char* filename_ptr, int filename_len
 );
+
+__attribute__((import_module("env"), import_name("ore_rpc_call")))
+extern uint64_t host_ore_rpc_call(
+    const char* target_ptr, uint32_t target_len,
+    const char* func_ptr, uint32_t func_len,
+    const char* data_ptr, uint32_t data_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_spawn")))
+extern uint64_t host_ore_rpc_spawn(
+    const char* tool_ptr, uint32_t tool_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_close")))
+extern int32_t host_ore_rpc_close(
+    const char* uri_ptr, uint32_t uri_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_parallel")))
+extern uint64_t host_ore_rpc_parallel(
+    const char* target_ptr, uint32_t target_len,
+    const char* func_ptr, uint32_t func_len,
+    const char* batch_ptr, uint32_t batch_len
+);
+
+// Network Syscall Wrappers
 
 // Python Wrapper for Synchronous ore_fetch
 static PyObject* py_ore_fetch(PyObject* self, PyObject* args) {
@@ -78,17 +122,128 @@ static PyObject* py_ore_fetch_async(PyObject* self, PyObject* args) {
     return PyLong_FromLong(result);
 }
 
+// ORE-RPC Syscall Wrappers (Zero-Serialization Hardware Memcpy)
+
+// _ore.rpc_call(target: str, func: str, payload: bytes/str) -> bytes
+static PyObject* py_ore_rpc_call(PyObject* self, PyObject* args) {
+    const char *target, *func;
+    Py_ssize_t target_len, func_len;
+    Py_buffer data_buf;
+
+    if (!PyArg_ParseTuple(args, "s#s#s*",
+                          &target, &target_len,
+                          &func, &func_len,
+                          &data_buf)) {
+        return NULL;
+    }
+
+    uint64_t packed = host_ore_rpc_call(
+        target, (uint32_t)target_len,
+        func, (uint32_t)func_len,
+        (const char*)data_buf.buf, (uint32_t)data_buf.len
+    );
+    PyBuffer_Release(&data_buf);
+
+    if (packed == 0) {
+        PyErr_SetString(PyExc_RuntimeError, "ORE-RPC call failed or was rate-limited by Kernel");
+        return NULL;
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    char* raw_ptr = (char*)(uintptr_t)out_ptr;
+
+    PyObject* py_bytes = PyBytes_FromStringAndSize(raw_ptr, (Py_ssize_t)out_len);
+    ore_free(out_ptr, out_len);
+    return py_bytes;
+}
+
+// _ore.rpc_spawn(tool_name: str) -> str ("ore://local/res/<uuid>")
+static PyObject* py_ore_rpc_spawn(PyObject* self, PyObject* args) {
+    const char *tool;
+    Py_ssize_t tool_len;
+
+    if (!PyArg_ParseTuple(args, "s#", &tool, &tool_len)) {
+        return NULL;
+    }
+
+    uint64_t packed = host_ore_rpc_spawn(tool, (uint32_t)tool_len);
+    if (packed == 0) {
+        PyErr_SetString(PyExc_RuntimeError, "ORE-RPC failed to spawn Stateful Actor");
+        return NULL;
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    char* raw_ptr = (char*)(uintptr_t)out_ptr;
+
+    PyObject* py_str = PyUnicode_FromStringAndSize(raw_ptr, (Py_ssize_t)out_len);
+    ore_free(out_ptr, out_len);
+    return py_str;
+}
+
+// _ore.rpc_close(uri: str) -> int (0 = closed, -1 = not found)
+static PyObject* py_ore_rpc_close(PyObject* self, PyObject* args) {
+    const char *uri;
+    Py_ssize_t uri_len;
+
+    if (!PyArg_ParseTuple(args, "s#", &uri, &uri_len)) {
+        return NULL;
+    }
+
+    int32_t res = host_ore_rpc_close(uri, (uint32_t)uri_len);
+    return PyLong_FromLong((long)res);
+}
+
+// _ore.rpc_parallel(target: str, func: str, packed_batch: bytes) -> bytes
+static PyObject* py_ore_rpc_parallel(PyObject* self, PyObject* args) {
+    const char *target, *func;
+    Py_ssize_t target_len, func_len;
+    Py_buffer batch_buf;
+
+    if (!PyArg_ParseTuple(args, "s#s#s*",
+                          &target, &target_len,
+                          &func, &func_len,
+                          &batch_buf)) {
+        return NULL;
+    }
+
+    uint64_t packed = host_ore_rpc_parallel(
+        target, (uint32_t)target_len,
+        func, (uint32_t)func_len,
+        (const char*)batch_buf.buf, (uint32_t)batch_buf.len
+    );
+    PyBuffer_Release(&batch_buf);
+
+    if (packed == 0) {
+        PyErr_SetString(PyExc_RuntimeError, "ORE-RPC parallel call failed or was rate-limited");
+        return NULL;
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    char* raw_ptr = (char*)(uintptr_t)out_ptr;
+
+    PyObject* py_bytes = PyBytes_FromStringAndSize(raw_ptr, (Py_ssize_t)out_len);
+    ore_free(out_ptr, out_len);
+    return py_bytes;
+}
+
 // Register Methods
 static PyMethodDef OreMethods[] = {
     {"fetch", py_ore_fetch, METH_VARARGS, "Synchronous HTTP fetch via Ore Kernel"},
     {"fetch_async", py_ore_fetch_async, METH_VARARGS, "Asynchronous background HTTP fetch via Ore Kernel"},
+    {"rpc_call", py_ore_rpc_call, METH_VARARGS, "Cross-sandbox binary memcpy RPC call via Ore Kernel"},
+    {"rpc_spawn", py_ore_rpc_spawn, METH_VARARGS, "Spawns a persistent Stateful Actor in RAM"},
+    {"rpc_close", py_ore_rpc_close, METH_VARARGS, "Closes a Stateful Actor and reclaims RAM"},
+    {"rpc_parallel", py_ore_rpc_parallel, METH_VARARGS, "Multi-core parallel batch RPC fan-out"},
     {NULL, NULL, 0, NULL}
 };
 
 static struct PyModuleDef oremodule = {
     PyModuleDef_HEAD_INIT,
     "_ore", // Module name in Python: import _ore
-    "Ore Kernel WASM Linker Bridge",
+    "Ore Kernel WASM Linker & RPC Bridge",
     -1,
     OreMethods
 };
