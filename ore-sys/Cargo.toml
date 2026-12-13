@@ -2,12 +2,13 @@
 name = "ore-sys"
 version = "0.1.0"
 edition = "2024"
-description = "The official system Guest ABI for Ore Kernel WASM Sandboxes (True Memory Fusion)"
+description = "The official system Guest ABI for Ore Kernel WASM Sandboxes (True Memory Fusion & ORE-RPC)"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Mahavishnu-K/ore-kernel"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 bincode = "1.3"
 
 [features]

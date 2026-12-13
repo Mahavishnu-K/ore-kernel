@@ -866,30 +866,21 @@ async fn main() {
                     let mut cmd = std::process::Command::new("cargo");
                     cmd.current_dir(path);
 
-                    if *shared || *host {
-                        // FOR CUSTOM OS LINKING: We must use `rustc` to pass raw LLVM flags
-                        cmd.args(["rustc", "--target", rust_target, "--release", "--"]);
+                    // Always use `cargo rustc` so we can pass `--export-dynamic` for ORE-RPC & ORE-LD
+                    cmd.args(["rustc", "--target", rust_target, "--release", "--"]);
 
-                        if *shared {
-                            cmd.args(["-C", "relocation-model=pic", "-C", "link-arg=-shared"]);
-                        } else if *host {
-                            cmd.args([
-                                "-C",
-                                "link-arg=--export-dynamic",
-                                "-C",
-                                "link-arg=--import-table",
-                            ]);
-                        }
-                    } else {
+                    if *shared {
+                        cmd.args(["-C", "relocation-model=pic", "-C", "link-arg=-shared"]);
+                    } else if *host {
                         cmd.args([
-                            "rustc",
-                            "--target",
-                            rust_target,
-                            "--release",
-                            "--",
                             "-C",
                             "link-arg=--export-dynamic",
+                            "-C",
+                            "link-arg=--import-table",
                         ]);
+                    } else {
+                        // Standard cartridge: preserve `ore_alloc`, `ore_free`, and `ore_rpc_handler` exports!
+                        cmd.args(["-C", "link-arg=--export-dynamic"]);
                     }
 
                     let build = cmd.output().expect("Failed to execute cargo build.");
@@ -1381,7 +1372,14 @@ async fn main() {
 
                         let mut cmd;
 
-                        if *shared || *host {
+                        let source_code = fs::read_to_string(filepath).unwrap_or_default();
+                        let needs_cargo = *shared
+                            || *host
+                            || source_code.contains("ore_sys")
+                            || source_code.contains("serde")
+                            || source_code.contains("bincode");
+
+                        if needs_cargo {
                             if build_dir.exists() {
                                 fs::remove_dir_all(&build_dir).unwrap();
                             }
@@ -1392,10 +1390,8 @@ async fn main() {
 
                             let features = if *shared {
                                 r#"features = ["plugin"]"#
-                            } else if *host {
-                                r#"features = ["host"]"#
                             } else {
-                                ""
+                                r#"features = ["host"]"#
                             };
 
                             // Smart local resolution: If we are testing inside the repo, use the local path.
@@ -1437,6 +1433,9 @@ async fn main() {
 
     [dependencies]
     {}
+    serde = {{ version = "1.0", features = ["derive"] }}
+    serde_json = "1.0"
+    bincode = "1.3"
 
     [profile.release]
     opt-level = 3
@@ -1468,6 +1467,9 @@ async fn main() {
                                     "-C",
                                     "link-arg=--import-table",
                                 ]);
+                            } else {
+                                // Standard Rust tool using ore_sys: keep ore_alloc & ore_rpc_handler exported!
+                                cmd.args(["-C", "link-arg=--export-dynamic"]);
                             }
                         } else {
                             cmd = std::process::Command::new("rustc");
@@ -1487,7 +1489,7 @@ async fn main() {
                         let build = cmd.output().expect("Failed to execute compiler.");
 
                         if build.status.success() {
-                            if *shared || *host {
+                            if needs_cargo {
                                 let compiled_wasm = build_dir
                                     .join("target")
                                     .join(rust_target)
@@ -1496,7 +1498,7 @@ async fn main() {
                                 fs::copy(&compiled_wasm, &dest_file)
                                     .expect("Failed to copy compiled WASM to tools folder");
 
-                                fs::remove_dir_all(&build_dir).unwrap();
+                                let _ = fs::remove_dir_all(&build_dir);
                             }
 
                             println!("{} Cartridge forged successfully!", "[+]".green());
@@ -1894,7 +1896,9 @@ async fn main() {
                         println!("{} Initializing Zig WASI compiler...", "[~]".yellow());
 
                         let tmp_zig_dir = get_ore_dir().join(".tmp_build").join("zig_inject");
-                        if *host {
+                        
+                        // Inject ore.zig for both --host and standard tools
+                        if !*shared {
                             fs::create_dir_all(&tmp_zig_dir).unwrap();
                             let sys_zig_content = include_str!("syskit/ore.zig");
                             fs::write(tmp_zig_dir.join("ore.zig"), sys_zig_content)
@@ -1934,20 +1938,26 @@ async fn main() {
                                 &format!("-More_sys={}", mod_path.display()),
                             ]);
                         } else {
+                            let mod_path = tmp_zig_dir.join("ore.zig");
                             cmd.args([
                                 "build-exe",
-                                filepath,
                                 "-target",
                                 "wasm32-wasi",
                                 "-O",
                                 "ReleaseFast",
+                                "-rdynamic",
+                                "--import-symbols",
                                 &format!("-femit-bin={}", dest_file.to_str().unwrap()),
+                                "--dep",
+                                "ore_sys",
+                                &format!("-Mroot={}", filepath),
+                                &format!("-More_sys={}", mod_path.display()),
                             ]);
                         }
 
                         let build = cmd.output().expect("Failed to execute zig");
 
-                        if *host {
+                        if !*shared {
                             let _ = fs::remove_dir_all(&tmp_zig_dir);
                         }
 
@@ -1991,15 +2001,14 @@ async fn main() {
                         }
 
                         let tmp_include_dir = get_ore_dir().join(".tmp_build").join("cpp_inject");
-                        if *shared || *host {
-                            fs::create_dir_all(&tmp_include_dir).unwrap();
-                            let ore_h_content = include_str!("syskit/ore.h");
-                            fs::write(tmp_include_dir.join("ore.h"), ore_h_content)
-                                .expect("Failed to write temporary ore.h SDK");
+                        
+                        fs::create_dir_all(&tmp_include_dir).unwrap();
+                        let ore_h_content = include_str!("syskit/ore.h");
+                        fs::write(tmp_include_dir.join("ore.h"), ore_h_content)
+                            .expect("Failed to write temporary ore.h SDK");
 
-                            let include_arg = format!("-I{}", tmp_include_dir.display());
-                            cmd.arg(&include_arg);
-                        }
+                        let include_arg = format!("-I{}", tmp_include_dir.display());
+                        cmd.arg(&include_arg);
 
                         if *shared {
                             cmd.args([
@@ -2029,6 +2038,7 @@ async fn main() {
                             cmd.args([
                                 "-target",
                                 "wasm32-wasi",
+                                "-Wl,--export-dynamic",
                                 "-O3",
                                 "-o",
                                 dest_file.to_str().unwrap(),
@@ -2037,9 +2047,7 @@ async fn main() {
 
                         let build_result = cmd.output();
 
-                        if *shared || *host {
-                            let _ = fs::remove_dir_all(&tmp_include_dir);
-                        }
+                        let _ = fs::remove_dir_all(&tmp_include_dir);
 
                         match build_result {
                             Ok(build) => {

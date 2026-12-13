@@ -1,4 +1,4 @@
-// ore.h - The Official ORE Systems SDK
+// ore.h - The Official ORE Systems SDK (Memory Fusion & ORE-RPC)
 
 #ifndef ORE_H
 #define ORE_H
@@ -7,8 +7,7 @@
 extern "C" {
 #endif
 
-// PLUGIN API (Used by the Developer to export math to .wasi.so)
-// Makes the function visible to the ORE Kernel for dynamic linking.
+// PLUGIN API (Used by Developers to export functions to .wasi.so)
 #ifdef __cplusplus
 // If compiling C++, automatically inject extern "C" to prevent Name Mangling!
 #define ORE_PLUGIN extern "C" __attribute__((visibility("default")))
@@ -17,10 +16,12 @@ extern "C" {
 #define ORE_PLUGIN __attribute__((visibility("default")))
 #endif
 
-// HOST API (Used by the Developer to load .wasi.so inside the Agent)
+// HOST & RPC API (Used inside .wasm Cartridges)
 #ifndef ORE_PLUGIN_MODE
 
-// Raw WebAssembly Imports (Hidden from the developer)
+#include <stdlib.h>
+
+// Raw WebAssembly Imports for ORE-LD (Memory Fusion)
 __attribute__((import_module("env"), import_name("ore_dlopen")))
 extern int __ore_dlopen(const char* filename, unsigned int len);
 
@@ -33,8 +34,39 @@ extern int __ore_dlclose(int handle);
 __attribute__((import_module("env"), import_name("ore_dlerror")))
 extern int __ore_dlerror(char* buffer, unsigned int max_len);
 
-// A safe handle for a loaded ORE Plugin
-typedef int OrePlugin;
+// Raw WebAssembly Imports for ORE-RPC (Shared-Nothing Isolated Memcpy)
+__attribute__((import_module("env"), import_name("ore_rpc_call")))
+extern unsigned long long __ore_rpc_call(
+    const char* target_ptr, unsigned int target_len,
+    const char* func_ptr, unsigned int func_len,
+    const void* data_ptr, unsigned int data_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_spawn")))
+extern unsigned long long __ore_rpc_spawn(
+    const char* tool_ptr, unsigned int tool_len
+);
+
+__attribute__((import_module("env"), import_name("ore_rpc_close")))
+extern int __ore_rpc_close(
+    const char* uri_ptr, unsigned int uri_len
+);
+
+// Exported Guest Allocators for ORE-RPC Hardware Memcpy
+__attribute__((export_name("ore_alloc"), visibility("default")))
+unsigned int ore_alloc(unsigned int size) {
+    if (size == 0) return 0;
+    void* ptr = malloc(size);
+    return (unsigned int)(unsigned long)ptr;
+}
+
+__attribute__((export_name("ore_free"), visibility("default")))
+void ore_free(unsigned int ptr, unsigned int size) {
+    (void)size;
+    if (ptr != 0) {
+        free((void*)(unsigned long)ptr);
+    }
+}
 
 // Tiny custom strlen so we don't force <string.h> dependencies on the developer
 static inline unsigned int __ore_strlen(const char* str) {
@@ -43,7 +75,9 @@ static inline unsigned int __ore_strlen(const char* str) {
     return len;
 }
 
-// Elegant API to load a plugin
+// ─── ORE-LD Wrappers ─────────────────────────────────────────────────────────
+typedef int OrePlugin;
+
 static inline OrePlugin ore_load(const char* plugin_name) {
     return __ore_dlopen(plugin_name, __ore_strlen(plugin_name));
 }
@@ -60,6 +94,66 @@ static inline int ore_error(char* buffer, unsigned int max_len) {
 #define ORE_BIND(plugin_handle, func_name, ret_type, ...) \
     ret_type (*func_name)(__VA_ARGS__) = (ret_type (*)(__VA_ARGS__))__ore_dlsym(plugin_handle, #func_name, __ore_strlen(#func_name))
 
+// ─── ORE-RPC Wrappers & Macros ───────────────────────────────────────────────
+typedef struct {
+    unsigned char* ptr;
+    unsigned int len;
+} OreSlice;
+
+static inline void ore_slice_free(OreSlice s) {
+    if (s.ptr != 0) {
+        free(s.ptr);
+    }
+}
+
+// Packs a (ptr, len) return value into a 64-bit integer for the ORE Kernel
+#define ORE_RPC_PACK(ptr, len) \
+    ((((unsigned long long)(unsigned int)(unsigned long)(ptr)) << 32) | ((unsigned long long)(unsigned int)(len)))
+
+// Declares an exported C/C++ ORE-RPC function:
+// Usage:
+//   ORE_RPC_EXPORT(my_func, in_ptr, in_len) {
+//       ...
+//       return ORE_RPC_PACK(out_ptr, out_len);
+//   }
+#ifdef __cplusplus
+#define ORE_RPC_EXPORT(func_name, ptr_arg, len_arg) \
+    extern "C" __attribute__((export_name(#func_name), visibility("default"))) \
+    unsigned long long func_name(const unsigned char* ptr_arg, unsigned int len_arg)
+#else
+#define ORE_RPC_EXPORT(func_name, ptr_arg, len_arg) \
+    __attribute__((export_name(#func_name), visibility("default"))) \
+    unsigned long long func_name(const unsigned char* ptr_arg, unsigned int len_arg)
+#endif
+
+static inline OreSlice ore_rpc_call(
+    const char* target,
+    const char* func_name,
+    const void* data,
+    unsigned int data_len
+) {
+    unsigned long long packed = __ore_rpc_call(
+        target, __ore_strlen(target),
+        func_name, __ore_strlen(func_name),
+        data, data_len
+    );
+    OreSlice out;
+    out.ptr = (unsigned char*)(unsigned long)(unsigned int)(packed >> 32);
+    out.len = (unsigned int)(packed & 0xFFFFFFFFULL);
+    return out;
+}
+
+static inline OreSlice ore_rpc_spawn(const char* tool_name) {
+    unsigned long long packed = __ore_rpc_spawn(tool_name, __ore_strlen(tool_name));
+    OreSlice out;
+    out.ptr = (unsigned char*)(unsigned long)(unsigned int)(packed >> 32);
+    out.len = (unsigned int)(packed & 0xFFFFFFFFULL);
+    return out;
+}
+
+static inline int ore_rpc_close_uri(const char* uri, unsigned int uri_len) {
+    return __ore_rpc_close(uri, uri_len);
+}
 
 #endif // ORE_PLUGIN_MODE
 

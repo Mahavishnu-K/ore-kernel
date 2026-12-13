@@ -1,4 +1,6 @@
-// RAW WEBASSEMBLY IMPORTS
+const std = @import("std");
+
+// RAW WEBASSEMBLY IMPORTS (ORE-LD)
 const ore_dlopen = @extern(
     *const fn ([*]const u8, u32) callconv(.c) i32,
     .{
@@ -30,10 +32,49 @@ const ore_dlerror = @extern(
     },
 );
 
+// RAW WEBASSEMBLY IMPORTS (ORE-RPC)
+const __ore_rpc_call = @extern(
+    *const fn ([*]const u8, u32, [*]const u8, u32, [*]const u8, u32) callconv(.c) u64,
+    .{
+        .name = "ore_rpc_call",
+        .linkage = .strong,
+    },
+);
+const __ore_rpc_spawn = @extern(
+    *const fn ([*]const u8, u32) callconv(.c) u64,
+    .{
+        .name = "ore_rpc_spawn",
+        .linkage = .strong,
+    },
+);
+const __ore_rpc_close = @extern(
+    *const fn ([*]const u8, u32) callconv(.c) i32,
+    .{
+        .name = "ore_rpc_close",
+        .linkage = .strong,
+    },
+);
+
+// ─── EXPORTED GUEST ALLOCATORS FOR ORE-RPC MEMCPY ────────────────────────────
+export fn ore_alloc(size: u32) u32 {
+    if (size == 0) return 0;
+    const slice = std.heap.wasm_allocator.alloc(u8, @as(usize, size)) catch return 0;
+    return @as(u32, @intFromPtr(slice.ptr));
+}
+
+export fn ore_free(ptr: u32, size: u32) void {
+    if (ptr == 0 or size == 0) return;
+    const slice_ptr: [*]u8 = @ptrFromInt(@as(usize, ptr));
+    std.heap.wasm_allocator.free(slice_ptr[0..@as(usize, size)]);
+}
+
 pub const OreError = error{
     PluginLoadFailed,
     SymbolNotFound,
     PluginCloseFailed,
+    RpcCallFailed,
+    RpcSpawnFailed,
+    OutOfMemory,
 };
 
 // ERROR INSPECTION (Zero-Allocation)
@@ -48,7 +89,7 @@ pub fn lastError() ?[]const u8 {
     return last_error_buf[0..@as(usize, @intCast(bytes))];
 }
 
-// THE HOST API
+// ORE-LD HOST API
 pub const Plugin = struct {
     handle: i32,
 
@@ -80,6 +121,78 @@ pub const Plugin = struct {
             const res = ore_dlclose(self.handle);
             if (res != 0) return error.PluginCloseFailed;
             self.handle = 0;
+        }
+    }
+};
+
+// ─── ORE-RPC API (Stateless & Stateful Actors) ───────────────────────────────
+
+/// Packs a slice allocated with `std.heap.wasm_allocator` into `(ptr << 32) | len`
+/// so the ORE Kernel can copy it out and free it via `ore_free`.
+pub fn packRpcReturn(slice: []const u8) u64 {
+    if (slice.len == 0) return 0;
+    const ptr = @as(u64, @intFromPtr(slice.ptr));
+    const len = @as(u64, @intCast(slice.len));
+    return (ptr << 32) | len;
+}
+
+/// Frees a byte slice returned by `rpcCall` or `Actor.call`.
+pub fn freeRpcSlice(slice: []u8) void {
+    if (slice.len > 0) {
+        std.heap.wasm_allocator.free(slice);
+    }
+}
+
+/// Calls an isolated WASM Sandbox or Stateful Actor URI via direct Kernel `memcpy`.
+pub fn rpcCall(target: []const u8, func_name: []const u8, payload: []const u8) OreError![]u8 {
+    const data_ptr: [*]const u8 = if (payload.len > 0) payload.ptr else "";
+    const packed_res = __ore_rpc_call(
+        target.ptr,
+        @as(u32, @intCast(target.len)),
+        func_name.ptr,
+        @as(u32, @intCast(func_name.len)),
+        data_ptr,
+        @as(u32, @intCast(payload.len)),
+    );
+    if (packed_res == 0) return error.RpcCallFailed;
+
+    const out_ptr = @as(usize, @intCast(packed_res >> 32));
+    const out_len = @as(usize, @intCast(packed_res & 0xFFFF_FFFF));
+    if (out_ptr == 0 or out_len == 0) return &[_]u8{};
+
+    const raw_ptr: [*]u8 = @ptrFromInt(out_ptr);
+    return raw_ptr[0..out_len];
+}
+
+/// A Stateful Actor handle (`ore://local/res/<uuid>`).
+pub const Actor = struct {
+    uri_buf: []u8,
+
+    pub fn spawn(tool_name: []const u8) OreError!Actor {
+        const packed_res = __ore_rpc_spawn(tool_name.ptr, @as(u32, @intCast(tool_name.len)));
+        if (packed_res == 0) return error.RpcSpawnFailed;
+
+        const out_ptr = @as(usize, @intCast(packed_res >> 32));
+        const out_len = @as(usize, @intCast(packed_res & 0xFFFF_FFFF));
+        if (out_ptr == 0 or out_len == 0) return error.RpcSpawnFailed;
+
+        const raw_ptr: [*]u8 = @ptrFromInt(out_ptr);
+        return Actor{ .uri_buf = raw_ptr[0..out_len] };
+    }
+
+    pub fn uri(self: Actor) []const u8 {
+        return self.uri_buf;
+    }
+
+    pub fn call(self: Actor, func_name: []const u8, payload: []const u8) OreError![]u8 {
+        return rpcCall(self.uri_buf, func_name, payload);
+    }
+
+    pub fn close(self: *Actor) void {
+        if (self.uri_buf.len > 0) {
+            _ = __ore_rpc_close(self.uri_buf.ptr, @as(u32, @intCast(self.uri_buf.len)));
+            std.heap.wasm_allocator.free(self.uri_buf);
+            self.uri_buf = &[_]u8{};
         }
     }
 };
