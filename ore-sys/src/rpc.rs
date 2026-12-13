@@ -265,8 +265,7 @@ impl Actor {
             return Err("Failed to spawn Stateful Actor in ORE Kernel");
         }
         let uri_bytes = unsafe { take_kernel_buffer(packed) };
-        let uri =
-            String::from_utf8(uri_bytes).map_err(|_| "Invalid UTF-8 in Capability URI")?;
+        let uri = String::from_utf8(uri_bytes).map_err(|_| "Invalid UTF-8 in Capability URI")?;
         Ok(Self { uri })
     }
 

@@ -1896,7 +1896,7 @@ async fn main() {
                         println!("{} Initializing Zig WASI compiler...", "[~]".yellow());
 
                         let tmp_zig_dir = get_ore_dir().join(".tmp_build").join("zig_inject");
-                        
+
                         // Inject ore.zig for both --host and standard tools
                         if !*shared {
                             fs::create_dir_all(&tmp_zig_dir).unwrap();
@@ -2001,7 +2001,7 @@ async fn main() {
                         }
 
                         let tmp_include_dir = get_ore_dir().join(".tmp_build").join("cpp_inject");
-                        
+
                         fs::create_dir_all(&tmp_include_dir).unwrap();
                         let ore_h_content = include_str!("syskit/ore.h");
                         fs::write(tmp_include_dir.join("ore.h"), ore_h_content)
