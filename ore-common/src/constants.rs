@@ -34,3 +34,9 @@ pub const DEFAULT_EMBEDDER: &str = "all-minilm";
 pub const DEFAULT_MAX_TOKENS_PER_MINUTE: u32 = 10_000;
 pub const DEFAULT_MAX_JSON_TOKENS: u32 = 8192;
 pub const DEFAULT_MAX_KV_CACHE_MB: u32 = 1024;
+
+// ORE-RPC Limits & Concurrency Defaults
+pub const DEFAULT_MAX_RPC_CALLS_PER_SEC: u32 = 1_000;
+pub const DEFAULT_MAX_RPC_BW_MB_PER_SEC: u32 = 500;
+pub const DEFAULT_MAX_CONCURRENT_PROCESSES: &str = "auto";
+pub const DEFAULT_ACTOR_IDLE_TTL_SECS: u64 = 300;

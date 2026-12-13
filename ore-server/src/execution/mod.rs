@@ -172,6 +172,9 @@ pub async fn execute_request(
         network_rules: manifest.network.rules.clone(),
         dynamic_vfs_path,
         wasm_path,
+        app_id: payload.app_id.clone(),
+        allowed_tools: manifest.execution.allowed_tools.clone(),
+        rpc_limits: manifest.rpc_limits.clone(),
     };
 
     let sandbox = state.sandbox.clone();

@@ -1,8 +1,9 @@
 //! Agent Manifest specification, permission models, and validation logic.
 
 use crate::constants::{
-    DEFAULT_FUEL_LIMIT, DEFAULT_MAX_JSON_TOKENS, DEFAULT_MAX_KV_CACHE_MB,
-    DEFAULT_MAX_TOKENS_PER_MINUTE,
+    DEFAULT_ACTOR_IDLE_TTL_SECS, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CONCURRENT_PROCESSES,
+    DEFAULT_MAX_JSON_TOKENS, DEFAULT_MAX_KV_CACHE_MB, DEFAULT_MAX_RPC_BW_MB_PER_SEC,
+    DEFAULT_MAX_RPC_CALLS_PER_SEC, DEFAULT_MAX_TOKENS_PER_MINUTE,
 };
 use crate::protocol::VectorMode;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,71 @@ pub struct AppManifest {
     pub ipc: Ipc,
     #[serde(default)]
     pub rag: Rag,
+    #[serde(default)]
+    pub rpc_limits: RpcLimits,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RpcLimits {
+    #[serde(default = "default_rpc_calls_per_sec")]
+    pub max_rpc_calls_per_second: u32,
+    #[serde(default = "default_rpc_bw_mb_per_sec")]
+    pub max_rpc_bandwidth_mb_per_second: u32,
+    #[serde(default = "default_max_concurrent_processes")]
+    pub max_concurrent_processes: String,
+    /// Seconds an idle Stateful Actor stays in RAM with an empty mailbox before being swept.
+    /// Set to `0` to pin the Actor in RAM permanently until explicitly closed.
+    #[serde(default = "default_actor_idle_ttl_secs")]
+    pub actor_idle_ttl_secs: u64,
+}
+
+impl Default for RpcLimits {
+    fn default() -> Self {
+        Self {
+            max_rpc_calls_per_second: default_rpc_calls_per_sec(),
+            max_rpc_bandwidth_mb_per_second: default_rpc_bw_mb_per_sec(),
+            max_concurrent_processes: default_max_concurrent_processes(),
+            actor_idle_ttl_secs: default_actor_idle_ttl_secs(),
+        }
+    }
+}
+
+impl RpcLimits {
+    /// Resolves `max_concurrent_processes`: `"auto"` maps to the host's physical CPU count
+    /// (minimum 1), while an explicit integer string parses to that exact worker count.
+    pub fn resolve_max_concurrent(&self, host_cpu_count: usize) -> usize {
+        let trimmed = self.max_concurrent_processes.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            host_cpu_count.max(1)
+        } else {
+            trimmed
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .unwrap_or_else(|| host_cpu_count.max(1))
+        }
+    }
+
+    /// Maximum allowed RPC bandwidth in bytes per second.
+    pub fn max_bandwidth_bytes_per_sec(&self) -> u64 {
+        (self.max_rpc_bandwidth_mb_per_second as u64) * 1024 * 1024
+    }
+}
+
+fn default_actor_idle_ttl_secs() -> u64 {
+    DEFAULT_ACTOR_IDLE_TTL_SECS
+}
+
+fn default_rpc_calls_per_sec() -> u32 {
+    DEFAULT_MAX_RPC_CALLS_PER_SEC
+}
+
+fn default_rpc_bw_mb_per_sec() -> u32 {
+    DEFAULT_MAX_RPC_BW_MB_PER_SEC
+}
+
+fn default_max_concurrent_processes() -> String {
+    DEFAULT_MAX_CONCURRENT_PROCESSES.to_string()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -438,6 +504,21 @@ impl AppManifest {
             rule.validate_inject_headers()?;
         }
 
+        // RULE 4: ORE-RPC Physics Limits
+        if self.rpc_limits.max_rpc_calls_per_second == 0 {
+            return Err("FATAL: 'max_rpc_calls_per_second' cannot be 0.".to_string());
+        }
+        if self.rpc_limits.max_rpc_bandwidth_mb_per_second == 0 {
+            return Err("FATAL: 'max_rpc_bandwidth_mb_per_second' cannot be 0.".to_string());
+        }
+        let conc = self.rpc_limits.max_concurrent_processes.trim();
+        if !conc.eq_ignore_ascii_case("auto") && conc.parse::<usize>().ok().is_none_or(|n| n == 0) {
+            return Err(format!(
+                "FATAL: 'max_concurrent_processes' must be \"auto\" or a positive integer, got '{}'.",
+                conc
+            ));
+        }
+
         Ok(())
     }
 }
@@ -587,5 +668,49 @@ mod tests {
         manifest.resources.stateful_paging = true;
         manifest.resources.json_history = false;
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn test_rpc_limits_defaults_and_resolution() {
+        let manifest = AppManifest {
+            app_id: "rpc_agent".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(manifest.rpc_limits.max_rpc_calls_per_second, 1000);
+        assert_eq!(manifest.rpc_limits.max_rpc_bandwidth_mb_per_second, 500);
+        assert_eq!(manifest.rpc_limits.max_concurrent_processes, "auto");
+        assert_eq!(manifest.rpc_limits.resolve_max_concurrent(16), 16);
+        assert!(manifest.validate().is_ok());
+
+        let mut custom = manifest.clone();
+        custom.rpc_limits.max_concurrent_processes = "8".to_string();
+        assert_eq!(custom.rpc_limits.resolve_max_concurrent(16), 8);
+        assert!(custom.validate().is_ok());
+    }
+
+    #[test]
+    fn test_rpc_limits_validation_rejects_zero_or_invalid() {
+        let mut m = AppManifest {
+            app_id: "rpc_agent".to_string(),
+            ..Default::default()
+        };
+        m.rpc_limits.max_rpc_calls_per_second = 0;
+        assert!(m.validate().is_err());
+
+        let mut m2 = AppManifest {
+            app_id: "rpc_agent".to_string(),
+            ..Default::default()
+        };
+        m2.rpc_limits.max_rpc_bandwidth_mb_per_second = 0;
+        assert!(m2.validate().is_err());
+
+        for bad in ["0", "-4", "unlimited"] {
+            let mut m3 = AppManifest {
+                app_id: "rpc_agent".to_string(),
+                ..Default::default()
+            };
+            m3.rpc_limits.max_concurrent_processes = bad.to_string();
+            assert!(m3.validate().is_err(), "expected error for '{}'", bad);
+        }
     }
 }

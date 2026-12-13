@@ -156,6 +156,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/ipc/pipe/merge", post(handlers::ipc::sys_merge_pipe))
         .route("/execute", post(handlers::system::execute_tool))
         .route("/net/fetch", post(handlers::system::network_fetch))
+        .route("/rpc", post(handlers::rpc::network_rpc))
+        .route("/rpc/spawn", post(handlers::rpc::spawn_actor_handler))
+        .route(
+            "/rpc/res/:id",
+            axum::routing::delete(handlers::rpc::drop_actor_handler),
+        )
         .layer(axum_middleware::from_fn_with_state(
             shared_state.clone(),
             auth_middleware,
@@ -164,6 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let gc_bus = shared_state.semantic_bus.clone();
     let gc_driver = shared_state.driver.clone();
+    let gc_sandbox = shared_state.sandbox.clone();
 
     // Background GC Loop
     tokio::spawn(async move {
@@ -174,6 +181,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Flush agents idle for > 5 minutes
             let _ = gc_driver.flush_idle_memory(5).await;
+
+            // Sweep idle Stateful RPC Actors whose empty-mailbox idle TTL has elapsed
+            let _ = gc_sandbox.rpc_manager.sweep_idle_actors();
 
             tick_count += 1;
             // Run Semantic Bus GC every 60 minutes

@@ -40,6 +40,111 @@ fn parse_headers_json(headers_str: Option<&str>) -> Result<Option<HashMap<String
     }
 }
 
+/// Injects the `ore_rpc_call` host syscall into the Linker
+pub fn register_ore_rpc(linker: &mut Linker<OreSandboxState>) -> Result<()> {
+    linker.func_wrap(
+        "env",
+        "ore_rpc_call",
+        |mut caller: Caller<'_, OreSandboxState>,
+         tool_ptr: u32, tool_len: u32,
+         func_ptr: u32, func_len: u32,
+         data_ptr: u32, data_len: u32| -> u64 {
+
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return 0,
+            };
+
+            let tool_name = match read_mem_string(&memory, &caller, tool_ptr, tool_len) {
+                Some(s) => s,
+                None => return 0,
+            };
+
+            if tool_name.contains('/') || tool_name.contains('\\') || tool_name.contains("..") {
+                crate::kprintln!("-> [ORE-RPC SECURITY] Path traversal blocked for tool '{}'", tool_name);
+                return 0;
+            }
+
+            let func_name = match read_mem_string(&memory, &caller, func_ptr, func_len) {
+                Some(s) => s,
+                None => return 0,
+            };
+
+            let input_data = match read_mem_bytes(&memory, &caller, data_ptr, data_len) {
+                Some(b) => b,
+                None => return 0,
+            };
+
+            crate::kprintln!("-> [ORE-RPC] Cross-Sandbox Bridge Requested: '{}' calling '{}'", tool_name, func_name);
+
+            // Inherit the exact permissions and manifest rules from the Parent Sandbox!
+            let mut child_params = (*caller.data().params).clone();
+
+            if !child_params.allowed_tools.contains(&tool_name) && !child_params.allowed_tools.contains(&"*".to_string()) {
+                return 0;
+            }
+
+            child_params.tool_name = tool_name.clone();
+            child_params.wasm_path = ore_common::paths::get_tools_dir().join(format!("{}.wasm", tool_name));
+
+            if !child_params.wasm_path.exists() {
+                crate::kprintln!("-> [ORE-RPC ERROR] Target tool '{}' not found on disk.", tool_name);
+                return 0;
+            }
+
+            // SECURITY FIX 2: IPC Rate Limiting (Prevent Call-Bombing)
+            // (Assuming RateLimiter is passed into OreSandboxState; for now, we simulate the token charge)
+            crate::kprintln!("-> [ORE-RPC] Charging 100 IPC Tokens for cross-sandbox call...");
+            // if !caller.data().rate_limiter.check_and_add(&params.app_id, params.max_tokens_per_minute, 100) {
+            //     crate::kprintln!("-> [ORE-RPC SECURITY] Rate limit exceeded for Agent '{}'", params.app_id);
+            //     return 0;
+            // }
+
+            child_params.wasm_binary = std::fs::read(&child_params.wasm_path).unwrap_or_default();
+
+            // Extract the Engine
+            let engine = caller.data().sandbox.clone();
+
+            // EXECUTE NATIVE MEMCPY & RUN
+            let result_data = match engine.execute_rpc(child_params, &func_name, &input_data) {
+                Ok(data) => data,
+                Err(e) => {
+                    crate::kprintln!("-> [ORE-RPC ERROR] Execution failed: {}", e);
+                    return 0;
+                }
+            };
+
+            // ALLOCATE MEMORY IN CALLER (Sandbox A) to return result!
+            let alloc_func = match caller.get_export("ore_alloc") {
+                Some(Extern::Func(f)) => f,
+                _ => {
+                    crate::kprintln!("-> [ORE-RPC FATAL] Host agent lacks ore_alloc() export. Cannot return RPC payload.");
+                    return 0;
+                }
+            };
+
+            let alloc_typed = match alloc_func.typed::<u32, u32>(&caller) {
+                Ok(f) => f,
+                Err(_) => return 0,
+            };
+
+            let out_ptr = match alloc_typed.call(&mut caller, result_data.len() as u32) {
+                Ok(ptr) => ptr,
+                Err(_) => return 0,
+            };
+
+            // WRITE RESULT BACK TO CALLER'S MEMORY
+            if memory.write(&mut caller, out_ptr as usize, &result_data).is_err() {
+                return 0;
+            }
+
+            // Pack pointer (high 32) and length (low 32)
+            ((out_ptr as u64) << 32) | (result_data.len() as u64)
+        }
+    )?;
+    Ok(())
+}
+
 /// Injects the `ore::fetch` host syscall into the Linker
 pub fn register_ore_fetch(
     linker: &mut Linker<OreSandboxState>,

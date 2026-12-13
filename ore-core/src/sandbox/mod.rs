@@ -9,13 +9,26 @@ pub mod vfs;
 pub use params::{ExecuteParams, OreResponseMeta};
 pub use state::OreSandboxState;
 
+use crate::rpc::{RpcManager, RpcMemcpy};
 use anyhow::Result;
-use wasmtime::{Config, Engine, Linker, Store, Trap};
+use std::sync::Arc;
+use wasmtime::{Config, Engine, Instance, Linker, Store, Trap};
 use wasmtime_wasi::p1::add_to_linker_sync;
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 
+/// A live, initialized Wasmtime Sandbox instance held in RAM for Stateful Actor execution.
+pub struct LiveRpcInstance {
+    pub store: Store<OreSandboxState>,
+    pub instance: Instance,
+    pub fuel_limit: u64,
+    pub _tmp_guard: state::TempDirGuard,
+    pub _portal_guard: state::ThreadJoinGuard,
+}
+
+#[derive(Clone)]
 pub struct WasmSandbox {
     engine: Engine,
+    pub rpc_manager: Arc<RpcManager>,
 }
 
 impl Default for WasmSandbox {
@@ -30,7 +43,10 @@ impl WasmSandbox {
         config.consume_fuel(true);
         config.wasm_component_model(true);
         let engine = Engine::new(&config)?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            rpc_manager: Arc::new(RpcManager::new()),
+        })
     }
 
     /// The "Inception" Execution (Happens per-request)
@@ -50,14 +66,16 @@ impl WasmSandbox {
         // Start Background IPC Portal (Crypto)
         let _portal_guard = portals::start_all(&host_tmp_dir)?;
 
-        // Register Syscalls
+        // Register Syscalls (Fetch, Async Fetch, and RPC)
         shims::register_ore_fetch(&mut linker, &host_tmp_dir, &params)?;
+        shims::register_ore_rpc(&mut linker)?;
 
         // Build WASI Context (Pipes, Mounts, Envs)
         let (wasi_ctx, stdout_buf, stderr_buf) = vfs::build_wasi_context(&host_tmp_dir, &params)?;
 
         // Create State Store & Apply Fuel Limits
-        let sandbox_state = OreSandboxState::new(wasi_ctx);
+        let sandbox_state =
+            OreSandboxState::new(wasi_ctx, Arc::new(self.clone()), Arc::new(params.clone()));
         let mut store = Store::new(&self.engine, sandbox_state);
 
         // Inject OS Routing Table
@@ -89,6 +107,183 @@ impl WasmSandbox {
 
         // Format Output
         Self::format_output(exec_result, stdout_buf, stderr_buf)
+    }
+
+    /// Boots and initializes a persistent WASM instance in RAM for Stateful Actors.
+    pub fn boot_rpc_instance(&self, params: &ExecuteParams) -> Result<LiveRpcInstance> {
+        let mut linker: Linker<OreSandboxState> = Linker::new(&self.engine);
+        add_to_linker_sync(&mut linker, |state| &mut state.wasi)?;
+        crate::linker::add_to_linker(&mut linker)?;
+
+        let (host_tmp_dir, tmp_guard) = vfs::setup_tmp_directory()?;
+        let portal_guard = portals::start_all(&host_tmp_dir)?;
+
+        shims::register_ore_fetch(&mut linker, &host_tmp_dir, params)?;
+        shims::register_ore_rpc(&mut linker)?;
+
+        let (wasi_ctx, _, _) = vfs::build_wasi_context(&host_tmp_dir, params)?;
+        let sandbox_state =
+            OreSandboxState::new(wasi_ctx, Arc::new(self.clone()), Arc::new(params.clone()));
+        let mut store = Store::new(&self.engine, sandbox_state);
+        shims::create_os_routing_table(&mut linker, &mut store)?;
+
+        // Sovereign Fuel Tank initialization
+        store.set_fuel(params.fuel_limit)?;
+
+        let module = cache::load_or_compile_module(&self.engine, params)?;
+        linker.define_unknown_imports_as_traps(&module)?;
+        let instance = linker.instantiate(&mut store, &module)?;
+
+        // Support standard WASI reactor initialization (often required by Go/C++/Zig)
+        if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
+            let _ = init.call(&mut store, ());
+        }
+
+        Ok(LiveRpcInstance {
+            store,
+            instance,
+            fuel_limit: params.fuel_limit,
+            _tmp_guard: tmp_guard,
+            _portal_guard: portal_guard,
+        })
+    }
+
+    /// Executes an RPC call against an already-booted `LiveRpcInstance` (Level-1 Transient Buffer Cycle):
+    /// Refills the instance's Sovereign Fuel Tank (`store.set_fuel(fuel_limit)`).
+    /// Allocates input buffer via `ore_alloc`.
+    /// Copies payload in via `RpcMemcpy::write_to_guest`.
+    /// Invokes `func_name` directly OR routes through `ore_rpc_handler`.
+    /// Copies output out via `RpcMemcpy::read_from_guest`.
+    /// Immediately frees BOTH `in_ptr` and `out_ptr` via `ore_free` (zero memory leaks).
+    pub fn execute_rpc_on_instance(
+        live: &mut LiveRpcInstance,
+        func_name: &str,
+        input_data: &[u8],
+    ) -> Result<Vec<u8>> {
+        // Sovereign Fuel Refill: Actor never starves across long lifetimes
+        live.store.set_fuel(live.fuel_limit)?;
+
+        let memory = live
+            .instance
+            .get_memory(&mut live.store, "memory")
+            .ok_or_else(|| anyhow::anyhow!("Target cartridge does not export 'memory'"))?;
+
+        let alloc_func = live
+            .instance
+            .get_typed_func::<u32, u32>(&mut live.store, "ore_alloc")
+            .map_err(|_| {
+                anyhow::anyhow!("Target cartridge does not export 'ore_alloc' for stateful RPC")
+            })?;
+
+        let free_func = live
+            .instance
+            .get_typed_func::<(u32, u32), ()>(&mut live.store, "ore_free")
+            .ok();
+
+        // Resolve whether the cartridge exports `func_name` directly or uses the universal `ore_rpc_handler`
+        let (target_func, effective_payload) = if let Ok(direct_fn) = live
+            .instance
+            .get_typed_func::<(u32, u32), u64>(&mut live.store, func_name)
+        {
+            (direct_fn, None)
+        } else if let Ok(handler_fn) = live
+            .instance
+            .get_typed_func::<(u32, u32), u64>(&mut live.store, "ore_rpc_handler")
+        {
+            let framed = RpcMemcpy::pack_route_envelope(func_name, input_data);
+            (handler_fn, Some(framed))
+        } else {
+            return Err(anyhow::anyhow!(
+                "Neither '{}' nor 'ore_rpc_handler' is exported by target cartridge",
+                func_name
+            ));
+        };
+
+        let payload_bytes: &[u8] = effective_payload.as_deref().unwrap_or(input_data);
+        let input_len = payload_bytes.len() as u32;
+
+        // Allocate input buffer in Sandbox B
+        let input_ptr = if input_len > 0 {
+            alloc_func.call(&mut live.store, input_len)?
+        } else {
+            0
+        };
+
+        // Direct Hardware Memcpy (Host/Sandbox A -> Sandbox B)
+        if let Err(e) =
+            RpcMemcpy::write_to_guest(&memory, &mut live.store, input_ptr, payload_bytes)
+        {
+            if input_len > 0
+                && let Some(ref free) = free_func
+            {
+                let _ = free.call(&mut live.store, (input_ptr, input_len));
+            }
+            return Err(anyhow::anyhow!(e));
+        }
+
+        // Execute target function
+        let call_res = target_func.call(&mut live.store, (input_ptr, input_len));
+
+        // ALWAYS free `input_ptr` inside Sandbox B immediately after execution
+        if input_len > 0
+            && let Some(ref free) = free_func
+        {
+            let _ = free.call(&mut live.store, (input_ptr, input_len));
+        }
+
+        let packed_res = call_res?;
+        let out_ptr = (packed_res >> 32) as u32;
+        let out_len = (packed_res & 0xFFFFFFFF) as u32;
+
+        // Copy result bytes out of Sandbox B
+        let output_res = RpcMemcpy::read_from_guest(&memory, &live.store, out_ptr, out_len);
+
+        // ALWAYS free `out_ptr` inside Sandbox B to prevent Zombie Leaks
+        if out_len > 0
+            && let Some(ref free) = free_func
+        {
+            let _ = free.call(&mut live.store, (out_ptr, out_len));
+        }
+
+        output_res.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// ORE-RPC Engine (Stateless One-Shot Execution with Progressive Enhancement):
+    /// Inspects the target `.wasm` exports:
+    /// - If `ore_alloc` + (`func_name` or `ore_rpc_handler`) exist -> Direct `RpcMemcpy`.
+    /// - If `ore_alloc` is missing (a standard WASI tool) -> Automatic fallback to `STDIN`/`STDOUT`!
+    pub fn execute_rpc(
+        &self,
+        params: ExecuteParams,
+        func_name: &str,
+        input_data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let module = cache::load_or_compile_module(&self.engine, &params)?;
+
+        let has_ore_alloc = module.get_export("ore_alloc").is_some();
+        let has_rpc_target = module.get_export(func_name).is_some()
+            || module.get_export("ore_rpc_handler").is_some();
+
+        if has_ore_alloc && has_rpc_target {
+            let mut live = self.boot_rpc_instance(&params)?;
+            Self::execute_rpc_on_instance(&mut live, func_name, input_data)
+        } else {
+            // Progressive Enhancement Fallback: Target is a standard WASI tool using STDIN/STDOUT
+            crate::kprintln!(
+                "-> [ORE-RPC FALLBACK] Cartridge '{}' lacks 'ore_alloc'. Routing via WASI STDIN/STDOUT pipe...",
+                params.tool_name
+            );
+            let mut fallback_params = params;
+            fallback_params.stdin = Some(input_data.to_vec());
+            if !func_name.is_empty() && func_name != "_start" {
+                fallback_params.args.push(func_name.to_string());
+            }
+            let out_str = self.execute(fallback_params)?;
+            if out_str.contains("\nKERNEL ERROR:") || out_str.starts_with("KERNEL ERROR:") {
+                return Err(anyhow::anyhow!(out_str));
+            }
+            Ok(out_str.into_bytes())
+        }
     }
 
     fn format_output(

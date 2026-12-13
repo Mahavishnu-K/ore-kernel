@@ -30,6 +30,7 @@ pub mod ipc;
 pub mod linker;
 pub mod memory;
 pub mod registry;
+pub mod rpc;
 pub mod sandbox;
 pub mod scheduler;
 pub mod telemetry;

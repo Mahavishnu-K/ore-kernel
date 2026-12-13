@@ -24,10 +24,5 @@ where
     linker.func_wrap("env", "ore_dlclose", syscalls::trap_ore_dlclose)?;
     linker.func_wrap("env", "ore_dlerror", syscalls::trap_ore_dlerror)?;
 
-    // The @ore/sdk Bridge (For Python & TS/JS)
-    // We will build these syscalls next for Room-to-Room IPC!
-    // linker.func_wrap("env", "ore_bridge_spawn", syscalls::trap_ore_bridge_spawn)?;
-    // linker.func_wrap("env", "ore_bridge_call", syscalls::trap_ore_bridge_call)?;
-
     Ok(())
 }

@@ -1,4 +1,6 @@
 use crate::linker::{HasLinkerState, LinkerState};
+use crate::sandbox::WasmSandbox;
+use crate::sandbox::params::ExecuteParams;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +12,19 @@ use wasmtime_wasi::p1::WasiP1Ctx;
 pub struct OreSandboxState {
     pub wasi: WasiP1Ctx,
     pub linker: LinkerState,
+
+    // Injected engine state allows Sandbox A to boot Sandbox B (RPC / Inception)
+    pub sandbox: Arc<WasmSandbox>,
+    pub params: Arc<ExecuteParams>,
 }
 
 impl OreSandboxState {
-    pub fn new(wasi: WasiP1Ctx) -> Self {
+    pub fn new(wasi: WasiP1Ctx, sandbox: Arc<WasmSandbox>, params: Arc<ExecuteParams>) -> Self {
         Self {
             wasi,
             linker: LinkerState::default(),
+            sandbox,
+            params,
         }
     }
 }

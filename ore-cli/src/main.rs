@@ -881,7 +881,15 @@ async fn main() {
                             ]);
                         }
                     } else {
-                        cmd.args(["build", "--target", rust_target, "--release"]);
+                        cmd.args([
+                            "rustc",
+                            "--target",
+                            rust_target,
+                            "--release",
+                            "--",
+                            "-C",
+                            "link-arg=--export-dynamic",
+                        ]);
                     }
 
                     let build = cmd.output().expect("Failed to execute cargo build.");
@@ -1469,6 +1477,8 @@ async fn main() {
                                 rust_target,
                                 "-C",
                                 "opt-level=3",
+                                "-C",
+                                "link-arg=--export-dynamic",
                                 "-o",
                                 dest_file.to_str().unwrap(),
                             ]);
