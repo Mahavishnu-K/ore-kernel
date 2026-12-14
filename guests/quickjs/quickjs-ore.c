@@ -1,17 +1,17 @@
 #include "quickjs-ore.h"
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <string.h>
 
 // Exported Guest Allocators for ORE-RPC Hardware Memcpy
-__attribute__((export_name("ore_alloc"), visibility("default")))
+__attribute__((used, export_name("ore_alloc"), visibility("default")))
 uint32_t ore_alloc(uint32_t size) {
     if (size == 0) return 0;
     void* ptr = malloc((size_t)size);
     return (uint32_t)(uintptr_t)ptr;
 }
 
-__attribute__((export_name("ore_free"), visibility("default")))
+__attribute__((used, export_name("ore_free"), visibility("default")))
 void ore_free(uint32_t ptr, uint32_t size) {
     (void)size;
     if (ptr != 0) {
@@ -61,6 +61,46 @@ extern uint64_t host_ore_rpc_parallel(
     const char* func_ptr, uint32_t func_len,
     const uint8_t* batch_ptr, uint32_t batch_len
 );
+
+// Helper: extracts raw bytes from an ArrayBuffer, TypedArray (Uint8Array), or String argument
+static const uint8_t* js_extract_bytes(
+    JSContext *ctx,
+    JSValueConst val,
+    size_t *out_len,
+    const char **cstr_to_free
+) {
+    *cstr_to_free = NULL;
+    size_t byte_offset = 0, byte_len = 0, bpe = 0;
+
+    // Check if it is a TypedArray (e.g., Uint8Array)
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &byte_offset, &byte_len, &bpe);
+    if (!JS_IsException(ab)) {
+        size_t ab_size = 0;
+        uint8_t *buf = JS_GetArrayBuffer(ctx, &ab_size, ab);
+        JS_FreeValue(ctx, ab);
+        if (buf) {
+            *out_len = byte_len;
+            return buf + byte_offset;
+        }
+    } else {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+
+    // Check if it is a direct ArrayBuffer
+    size_t ab_size = 0;
+    uint8_t *buf = JS_GetArrayBuffer(ctx, &ab_size, val);
+    if (buf) {
+        *out_len = ab_size;
+        return buf;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    // Fallback to UTF-8 String
+    const char *str = JS_ToCStringLen(ctx, out_len, val);
+    *cstr_to_free = str;
+    return (const uint8_t*)str;
+}
+
 
 // Synchronous Bridge Function: __ore__.fetch(method, url, headers, body, filename)
 static JSValue js_ore_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
