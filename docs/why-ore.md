@@ -22,7 +22,7 @@ Ore's answer is to put a single daemon between applications and the hardware. Ap
 | GPU contention | Concurrent loads can OOM | Semaphore leases, VRAM admission control, LRU eviction |
 | Model sharing | Each app loads its own copy | One loaded instance shared across apps |
 | Context persistence | History lost on restart; prefill recomputed on resume | Chat history and KV cache paged to disk and restored |
-| Tool execution | Docker, or unsandboxed host code | WebAssembly sandbox with fuel limits, VFS, and an egress proxy |
+| Tool execution | Docker, or unsandboxed host code | WebAssembly sandbox with fuel limits, VFS, an egress proxy, `ore-ld` plugins, and `ore-rpc` actors |
 | Shared memory between agents | External vector database | Built-in Semantic Bus with manifest-gated pipes |
 | Rate limiting | None | Per-agent `max_tokens_per_minute` |
 | PII / injection filtering | None | Heuristic regex filters (best-effort, see [Security Model](./security-model.md)) |
@@ -68,6 +68,19 @@ Plugins are limited to Rust, C, C++, and Zig. These toolchains can emit position
 The SDKs handle the ABI boilerplate: `ore.h` with the `ORE_BIND` macro for C/C++, `ore-sys` with `ore_export!` / `ore_bind!` for Rust, and `ore.zig` for Zig. Build a plugin with `ore mktool math.c --shared` and a host with `ore mktool agent.rs --host`.
 
 Details: [Polyglot Memory Fusion](./kernel-internals/polyglot-memory-fusion.md) · [Building Plugins](./building-plugins.md).
+
+---
+
+## 2b. Shared-nothing RPC and Stateful Actors (`ore-rpc`)
+
+`ore-ld` requires both sides to trust each other completely because they share one address space, and it only works for Rust, C, C++, and Zig. When tools should stay isolated from each other—or keep state warm in RAM across HTTP and cross-tool calls—Ore provides **`ore-rpc`**.
+
+- **Shared-nothing isolation:** Caller and callee run in separate Wasmtime `Store`s. The kernel allocates a transient buffer in the target (`ore_alloc`), copies the payload across (`RpcMemcpy`), runs the function, copies the result back, and frees both buffers (`ore_free`).
+- **Progressive fallback:** If a `.wasm` tool doesn't export `ore_alloc` (for example an existing Go or Python cartridge), `ore-rpc` falls back to WASI `STDIN`/`STDOUT` automatically.
+- **Stateful Actors (`ore://` URIs):** `POST /rpc/spawn` keeps a live `LiveRpcInstance` in RAM behind a bounded 1,024-message mailbox, refilling its fuel tank on each call and reclaiming idle actors after `actor_idle_ttl_secs`.
+- **Rate-limited and multi-core:** `[rpc_limits]` enforces per-agent calls/sec and bandwidth MB/sec token buckets, and `execute_parallel` scales worker threads to the host's CPU count.
+
+Details: [ORE-RPC & Stateful Actors](./kernel-internals/ore-rpc.md) · [Building ORE-RPC Tools](./building-rpc-tools.md).
 
 ---
 

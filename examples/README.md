@@ -36,7 +36,7 @@ python bot.py
 
 ## Shared Utility
 
-All examples import [`ore_client.py`](./ore_client.py) - a lightweight Python wrapper around Ore's HTTP API. It handles token authentication, error formatting, and streaming automatically.
+All examples import [`ore_client.py`](./ore_client.py) - a lightweight Python wrapper around Ore's HTTP API (`/run`, `/infer`, `/ipc/*`, `/execute`, `/net/fetch`, `/rpc`, `/rpc/spawn`, `/rpc/res/:id`). It handles token authentication, error formatting, and streaming automatically.
 
 ## Manifest Installation
 

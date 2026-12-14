@@ -46,9 +46,12 @@ POST /execute
 │ · AOT Zero-RAM Caching (.cwasm mmap)         │
 │ · CPU Fuel Limits (max_cpu_instructions)     │
 │ · Egress Proxy (ore::fetch host syscalls)    │
+│ · ORE-RPC Bridge (ore_rpc_call + RpcMemcpy)  │
 │ · Crypto Portal (Host Hardware Pipes)        │
 └──────────────────────────────────────────────┘
 ```
+
+For cross-sandbox calls and persistent Stateful Actors (`boot_rpc_instance`, `execute_rpc_on_instance`, `execute_rpc`, `LiveRpcInstance`), see [ORE-RPC & Stateful Actors](./ore-rpc.md).
 
 ### 1. Fixed Tool Mode ("Console Cartridges")
 - **Source:** [`ore-server/src/execution/tool.rs`](../../ore-server/src/execution/tool.rs)
@@ -85,12 +88,12 @@ The kernel sandbox is architected into modular components:
 
 ```text
 ore-core/src/sandbox/
-├── mod.rs               # Hypervisor facade (WasmSandbox struct & linear execution pipeline)
-├── params.rs            # Data contracts (ExecuteParams, OreResponseMeta)
+├── mod.rs               # Hypervisor facade (WasmSandbox, LiveRpcInstance, execute_rpc*)
+├── params.rs            # Data contracts (ExecuteParams, OreResponseMeta, is_tool_allowed)
 ├── state.rs             # OreSandboxState + RAII guards (TempDirGuard, ThreadJoinGuard)
 ├── cache.rs             # Ahead-Of-Time (.cwasm) compiler, timestamp validator & mmap loader
 ├── vfs.rs               # WASI VFS configuration, UNC sanitization & capability mounts
-├── shims.rs             # Host syscalls (ore::fetch, ore::fetch_async) & OS table
+├── shims.rs             # Host syscalls (ore::fetch, ore::fetch_async, env::ore_rpc_call) & OS table
 │                        # (the ore-ld linker in ore-core/src/linker/ is registered here too)
 ├── portals/             # Concurrent VFS background daemon
 │   ├── mod.rs           # Portal coordinator (start_all)

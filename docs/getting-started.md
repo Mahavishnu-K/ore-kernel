@@ -93,7 +93,7 @@ Every application that talks to Ore needs a manifest. Generate one interactively
 ore manifest my_agent
 ```
 
-The wizard asks which subsystems the agent needs (Privacy, Resources, File System, Network, Execution, IPC) and walks you through each one. It saves `manifests/my_agent.toml`.
+The wizard asks which subsystems the agent needs (Privacy, Resources, File System, Network, Execution, IPC, RPC) and walks you through each one. It saves `manifests/my_agent.toml`.
 
 For the next step, make sure the **Execution** section allows WASM and lists the tool:
 
@@ -148,6 +148,7 @@ ore ls --agents     # Registered agents + security status
 - **[Why Ore?](./why-ore.md)**: The problems Ore solves and the design behind each subsystem
 - **[Architecture](./architecture.md)**: The full request lifecycle and how the subsystems connect
 - **[Building Plugins](./building-plugins.md)**: Zero-copy Memory Fusion plugins with `ore-ld`
+- **[Building ORE-RPC Tools](./building-rpc-tools.md)**: Shared-nothing cross-sandbox RPC and Stateful Actors with `ore-rpc`
 - **[CLI Reference](./cli-reference.md)**: Every command
 - **[API Reference](./api-reference.md)**: Build your own client against the HTTP API
 - **[Security Model](./security-model.md)**: What Ore enforces, and its known limits

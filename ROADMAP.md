@@ -53,6 +53,7 @@ Ore is **alpha** (v0.1.0). This page tracks what's built, what's next, and where
 - [x] **WASM Guest Runtimes (`guests/`):** reproducible build pipelines for `system-py.wasm` (CPython 3.12 + wasi-vfs) and `system-js.wasm` (QuickJS-NG + Node polyfills), with embedded native C bridges (`_ore`, `__ore__`).
 - [x] **Host Syscalls (`ore::fetch`, `ore::fetch_async`):** direct synchronous and non-blocking asynchronous egress HTTP syscalls with custom JSON request headers and response streaming.
 - [x] **`ore-ld` dynamic linker:** `ore_dlopen` / `ore_dlsym` load `.wasi.so` plugins into a host's linear memory for zero-copy calls, with SDKs for Rust (`ore-sys`), C/C++ (`ore.h`), and Zig (`ore.zig`).
+- [x] **`ore-rpc` & Stateful Actors:** shared-nothing cross-sandbox `memcpy`, multi-route `ore_rpc_handler`, persistent `ore://` Actors with 1,024-capacity mailboxes and Idle-TTL GC, `[rpc_limits]` token-bucket rate limiting, HTTP gateway (`/rpc`, `/rpc/spawn`, `/rpc/res/:id`), and SDKs (`ore-sys::rpc`, `ore.h`, `ore.zig`).
 - [x] **Host shell mode:** an explicit escape hatch (`can_execute_shell = true`) that flags the agent as UNSAFE.
 
 ## Phase 3b: Cognitive MMU
@@ -79,6 +80,7 @@ Ore is **alpha** (v0.1.0). This page tracks what's built, what's next, and where
 
 - [ ] **Adversarial sandbox tests:** path traversal and symlink escapes from mounted directories, fuel exhaustion, egress-rule bypasses (redirects, IP literals, IDN hostnames, `localhost` aliases), and malformed `.wasm` / `.wasi.so` input.
 - [ ] **Firewall tests and tuning:** measure false positives (for example, SQL questions tripping the SQL-injection rule, or long numbers matched as card numbers) and false negatives on paraphrased injections. Document clearly what the firewall can and can't catch.
+- [ ] **In-sandbox `ore-rpc` host syscalls & rate limit wiring:** bind `ore_rpc_spawn`, `ore_rpc_close`, and `ore_rpc_parallel` in `ore-core/src/sandbox/shims.rs`, wire `RpcRateLimiter` + `RpcManager::route_call` into the in-guest `ore_rpc_call` host function, and complete `js_extract_bytes` in `guests/quickjs/quickjs-ore.c`.
 - [ ] **Panic safety:** replace `unwrap()` on locks and I/O in kernel paths with proper errors, so one bad request can't poison a mutex or take down the daemon.
 - [ ] **Reproducible benchmarks:** a `bench/` harness with fixed models, context lengths, and hardware notes for KV paging, sandbox start-up, and scheduler throughput.
 - [ ] **Stable formats:** version the KV-cache and Semantic Bus on-disk formats so upgrades migrate saved state. (Today, unreadable pipe files are quarantined as `.corrupt-<timestamp>` rather than lost.)
@@ -87,10 +89,10 @@ Ore is **alpha** (v0.1.0). This page tracks what's built, what's next, and where
 
 ⬜ Making Ore easy to adopt and letting the kernel drive agents.
 
-- [ ] **Python and TypeScript SDKs:** publish `ore-sdk` (PyPI) and `@ore/sdk` (npm) wrapping inference, the Message Bus, the Semantic Bus, and sandbox execution. `examples/ore_client.py` is the starting point.
+- [ ] **Python and TypeScript SDKs:** publish `ore-sdk` (PyPI) and `@ore/sdk` (npm) wrapping inference, the Message Bus, the Semantic Bus, sandbox execution, and `ore-rpc` (`examples/ore_client.py` already wraps `/rpc`, `/rpc/spawn`, and `/rpc/res/:id`).
 - [ ] **Event-driven wake-ups:** a manifest field such as `wake_up_on_pipe_update = "pipe_name"`, so the kernel notifies an agent when a pipe it watches changes, instead of agents polling.
 - [ ] **Streaming IPC:** replace `/ipc/listen` polling with server-sent events or WebSockets.
-- [ ] **SDK bridge for `ore-ld`:** let Python and JS agents call `.wasi.so` plugins through the kernel (`ore_bridge_spawn` / `ore_bridge_call` are stubbed out in `linker/mod.rs`).
+- [ ] **SDK bridge for `ore-ld`:** let Python and JS agents invoke `.wasi.so` plugins or kernel RPC actors seamlessly through native C bridges (`_ore`, `__ore__`).
 - [ ] **Framework adapters:** integrations for common agent frameworks such as LangChain, AutoGen, and CrewAI.
 
 ## Phase 6: Beyond one machine

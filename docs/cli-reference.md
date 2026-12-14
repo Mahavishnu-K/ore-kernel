@@ -184,6 +184,7 @@ ore manifest my_agent
    [ ] Network      (Egress Control)
    [ ] Execution    (WASM/Shell Sandbox)
    [ ] IPC          (Agent-to-Agent Swarm)
+   [ ] RPC          (Remote Procedure Calls & Actor Limits)
 ```
 
 The wizard dynamically prompts based on selections:
@@ -200,6 +201,7 @@ The wizard dynamically prompts based on selections:
   Each answer is checked as you type, against the same rules the kernel applies at load time. The wizard writes `inject_headers` into the rule, and at the end lists each secret name and whether it's already set in your shell or in `<ore_dir>/secrets.env`. It never asks for the key itself. See [Manifest Reference → Credential injection](./manifest-reference.md#credential-injection-inject_headers).
 - **Execution**: Configures WASM execution, `allowed_language_runtimes`, Raw Host Shell access, and whether this is a **coding/database agent** (`is_coding_agent`), which stops the firewall from blocking prompts that contain SQL or code.
 - **IPC**: Configures Agent-to-Agent Swarm, Semantic Pipes, Semantic Persistence, and Time Decay.
+- **RPC**: Configures `[rpc_limits]`: `max_rpc_calls_per_second`, `max_rpc_bandwidth_mb_per_second`, `max_concurrent_processes` (`"auto"` or integer `>= 1`), and `actor_idle_ttl_secs` (`0` = pin in RAM forever).
 
 Saves the manifest to `manifests/<app_id>.toml`. See [Manifest Reference](./manifest-reference.md).
 
@@ -267,7 +269,9 @@ ore mktool script.py --env data   # Python only: compiles with NumPy, Pandas, et
 | `-n`, `--name <name>` | Custom output name. Defaults to the filename or directory name. |
 | `-e`, `--env <env>` | Python only: `pure` (RustPython AOT, ~25MB, default) or `data` (CPython 3.14 with Data Science libs, ~110MB). |
 
-`--host` and `--shared` can't be combined. See [Building Plugins](./building-plugins.md) for what each flag passes to the compiler.
+`--host` and `--shared` can't be combined. See [Building Plugins](./building-plugins.md) for what each flag passes to the compiler, and [Building ORE-RPC Tools](./building-rpc-tools.md) for RPC cartridges.
+
+**Automatic ORE-RPC SDK & dynamic export support:** Even without `--host` or `--shared`, standard builds in Rust, C, C++, and Zig automatically pass `--export-dynamic` (`-rdynamic --import-symbols` in Zig) and inject the SDK (`ore-sys` with `features = ["host"]`, `serde`, `serde_json`, `bincode` for Rust when referenced; `ore.h` for C/C++; `ore.zig` as `ore_sys` for Zig) so `ore_alloc`, `ore_free`, and `ore_rpc_handler` remain exported.
 
 Supported languages: Rust (`.rs`), Go (`.go`), Python (`.py`), JavaScript (`.js`), TypeScript (`.ts`), Zig (`.zig`), C (`.c`), C++ (`.cpp`, `.cc`, `.cxx`).
 

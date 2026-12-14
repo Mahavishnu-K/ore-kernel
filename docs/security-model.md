@@ -63,6 +63,7 @@ Handlers look up the caller's manifest in the `AppRegistry` (loaded from `manife
 | `allowed_agent_targets` for agent-to-agent messages | `/ipc/send` |
 | `allowed_semantic_pipes` for reading and writing shared memory | `/ipc/share`, `/ipc/search`, `/ipc/pipe/*` (branch and merge check **both** pipes) |
 | `can_execute_wasm`, `allowed_tools`, `allowed_language_runtimes`, `can_execute_shell` | `/execute` |
+| `can_execute_wasm`, `allowed_tools` (`is_tool_allowed`), `[rpc_limits]` | `/rpc`, `/rpc/spawn`, `ore_rpc_call` |
 | `allowed_models` (first concrete entry picks the model) | `/infer`, `/compact` |
 
 Manifests are read once at boot. Restart the kernel after editing them. A manifest that fails to parse or validate is skipped with a `[SECURITY ALERT]` log; the kernel still boots without that agent.
@@ -150,6 +151,17 @@ A `DashMap`-backed per-agent counter:
 - If `tokens_used + requested > max_tokens_per_minute`, the request is rejected with `429`.
 - `/run` and `/infer` currently charge a flat **1,000 tokens per request**, not the real token count, so the limit works as a requests-per-minute cap (`max_tokens_per_minute / 1000`).
 
+#### ORE-RPC Rate Limiting (`RpcRateLimiter`)
+
+**Source:** [`ore-core/src/rpc/rate_limiter.rs`](../ore-core/src/rpc/rate_limiter.rs)
+
+`POST /rpc` and `POST /rpc/spawn` enforce a per-agent token bucket (`[rpc_limits]`) before booting or allocating guest memory:
+
+- **Call rate:** `max_rpc_calls_per_second` (default `1,000` calls/s).
+- **Bandwidth:** `max_rpc_bandwidth_mb_per_second` (default `500` MiB/s), checked against request payload bytes.
+- Exceeding either bucket returns HTTP `429 Too Many Requests` (`ERR_RPC_RATE_LIMITED = -7`).
+- *Note:* In-guest `ore_rpc_call` syscalls in `ore-core/src/sandbox/shims.rs` do not yet invoke `RpcRateLimiter`; rate limiting currently gates the HTTP gateway routes.
+
 ---
 
 ### Layer 5: IPC Access Control
@@ -183,9 +195,10 @@ Tools and agent-generated scripts run inside `wasmtime`:
 6. **AOT cache integrity.** Compiled `.cwasm` files are checked against the source module's modification time and recompiled when stale.
 7. **Manifest enforcement.** Execution requires `can_execute_wasm = true`. Tools must be in `allowed_tools` (or `"*"`), and script runtimes in `allowed_language_runtimes`.
 
-#### `ore-ld` plugins
+#### `ore-ld` plugins vs. `ore-rpc` sandboxes
 
-Memory Fusion plugins (`.wasi.so`) are linked into a host tool's linear memory. They're isolated from the kernel and the host OS, but **not from the host tool**: a plugin can read and write all of the host's memory. Only load plugins you trust as much as the host. See [Polyglot Memory Fusion](./kernel-internals/polyglot-memory-fusion.md).
+- **`ore-ld` plugins (`.wasi.so`):** linked into a host tool's linear memory. They're isolated from the kernel and the host OS, but **not from the host tool**: a plugin can read and write all of the host's memory. Only load plugins you trust as much as the host. See [Polyglot Memory Fusion](./kernel-internals/polyglot-memory-fusion.md).
+- **`ore-rpc` tools & Stateful Actors (`.wasm`):** run in **separate Wasmtime `Store`s** (shared-nothing). The kernel moves input/output bytes with bounds-checked `RpcMemcpy`, rejects `/`, `\`, and `..` in tool names, checks `allowed_tools`, and refills the actor's fuel limit (`max_cpu_instructions`) on every call. Remote `ore://` and `http(s)://` RPC calls go through the Layer 7 `check_egress` firewall and `inject_headers` credential injector using the calling agent's manifest. See [ORE-RPC & Stateful Actors](./kernel-internals/ore-rpc.md).
 
 ---
 

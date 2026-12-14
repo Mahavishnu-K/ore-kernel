@@ -571,4 +571,87 @@ curl -H "Authorization: Bearer $(cat ore-kernel.token)" \
 
 ---
 
+## RPC Routes
+
+Source: [`ore-server/src/handlers/rpc.rs`](../ore-server/src/handlers/rpc.rs)
+
+Binary cross-sandbox RPC and Stateful Actor lifecycle endpoints (see [ORE-RPC & Stateful Actors](./kernel-internals/ore-rpc.md)). Unlike `/execute`, `/rpc` accepts and returns raw `application/octet-stream` payloads and uses HTTP headers for routing and rate limiting against `[rpc_limits]`.
+
+### `POST /rpc`
+
+Invokes a function or route on a Stateless Tool (`X-Tool-Name`) or a live Stateful Actor (`X-Resource-URI`).
+
+```bash
+# Stateless tool call
+curl -X POST \
+     -H "Authorization: Bearer $(cat ore-kernel.token)" \
+     -H "Content-Type: application/octet-stream" \
+     -H "X-App-ID: my_agent" \
+     -H "X-Tool-Name: math_tool" \
+     -H "X-Func-Name: add" \
+     --data-binary '{"a": 2, "b": 3}' \
+     http://127.0.0.1:6767/rpc
+
+# Stateful Actor call (using CapabilityUri returned by /rpc/spawn)
+curl -X POST \
+     -H "Authorization: Bearer $(cat ore-kernel.token)" \
+     -H "Content-Type: application/octet-stream" \
+     -H "X-App-ID: my_agent" \
+     -H "X-Resource-URI: ore://local/res/7f8a9b2c-..." \
+     -H "X-Func-Name: increment" \
+     --data-binary '1' \
+     http://127.0.0.1:6767/rpc
+```
+
+**Headers:**
+
+| Header | Required | Description |
+|---|---|---|
+| `X-App-ID` | ✅ | Registered App ID whose `[execution]` and `[rpc_limits]` permissions apply |
+| `X-Func-Name` | ✅ | Exported function name (or route key for `ore_rpc_handler`) |
+| `X-Resource-URI` | ❌* | Target Stateful Actor URI (`ore://<node>/res/<uuid>`). *Either `X-Resource-URI` or `X-Tool-Name` is required* (`X-Resource-URI` takes precedence) |
+| `X-Tool-Name` | ❌* | Target `.wasm` tool name in `tools/` (with or without `.wasm`), or remote `http(s)://` endpoint |
+
+**Response:** `200 OK` with `Content-Type: application/octet-stream` containing raw binary output bytes.
+
+**Errors:** `400` missing `X-App-ID`, `X-Func-Name`, or target header · `401` unregistered agent · `403` `can_execute_wasm = false` or tool not in `allowed_tools` · `404` tool or actor URI not found / expired · `429` `[rpc_limits]` call-rate or bandwidth quota exceeded · `500` execution error.
+
+---
+
+### `POST /rpc/spawn`
+
+Boots a persistent Stateful Actor (`LiveRpcInstance`) in RAM with a bounded 1,024-message mailbox and returns its `CapabilityUri` (`ore://local/res/<uuid>`).
+
+```bash
+curl -X POST \
+     -H "Authorization: Bearer $(cat ore-kernel.token)" \
+     -H "X-App-ID: my_agent" \
+     -H "X-Tool-Name: counter_actor" \
+     http://127.0.0.1:6767/rpc/spawn
+```
+
+**Headers:** `X-App-ID` (required), `X-Tool-Name` (required).
+
+**Response:** `200 OK` plain text containing the spawned URI, e.g. `ore://local/res/7f8a9b2c-...`. The actor stays alive in RAM across calls until closed via `DELETE /rpc/res/:id` or reclaimed after `[rpc_limits].actor_idle_ttl_secs` (`0` pins it permanently).
+
+**Errors:** `400` missing header · `401` unregistered agent · `403` `can_execute_wasm = false` or tool not in `allowed_tools` · `404` tool `.wasm` not found · `429` `[rpc_limits]` rate limit exceeded · `500` actor boot error.
+
+---
+
+### `DELETE /rpc/res/:id`
+
+Fast-path RAII drop to close a Stateful Actor's mailbox immediately and reclaim its Wasmtime `Store` from RAM.
+
+```bash
+curl -X DELETE \
+     -H "Authorization: Bearer $(cat ore-kernel.token)" \
+     http://127.0.0.1:6767/rpc/res/7f8a9b2c-...
+```
+
+**Response:** `200 OK` `SUCCESS: Stateful Actor '<id>' closed and RAM reclaimed.`, or `404` if not found or already closed.
+
+> **Python Client:** [`examples/ore_client.py`](../examples/ore_client.py) exposes `ore.rpc(app_id, tool_or_uri, func_name, payload)`, `ore.rpc_spawn(app_id, tool_name)`, and `ore.rpc_close(uri_or_id)`.
+
+---
+
 **Next:** [Manifest Reference →](./manifest-reference.md)

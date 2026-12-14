@@ -15,7 +15,7 @@ The usual alternatives each give something up:
 - **Native FFI** shares memory and is fast, but a crash in the library takes down the host, and the library must be rebuilt for each OS and architecture.
 - **Microservices** are isolated, but every call pays for serialization and a network hop.
 
-`ore-ld` lets a host WebAssembly module load a plugin into **its own linear memory** at runtime and call it through a function pointer. The data is never copied.
+`ore-ld` lets a host WebAssembly module load a plugin into **its own linear memory** at runtime and call it through a function pointer. The data is never copied. (For **shared-nothing** communication across separate sandboxes and persistent Stateful Actors, see [ORE-RPC & Stateful Actors](./ore-rpc.md).)
 
 ---
 

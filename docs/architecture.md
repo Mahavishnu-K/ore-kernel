@@ -55,6 +55,14 @@ Applications never talk to the GPU or host operating system directly. They talk 
 ║   └──────────────────────────────────────────────┘   ║
 ║                                                      ║
 ║   ┌──────────────────────────────────────────────┐   ║
+║   │  ORE-RPC & Stateful Actors (rpc/)            │   ║
+║   │  · Shared-nothing cross-sandbox memcpy       │   ║
+║   │  · Stateful Actors (ore:// URIs, 1024 mpsc)  │   ║
+║   │  · Token-bucket rate limiter ([rpc_limits])  │   ║
+║   │  · Parallel multi-core fan-out & Idle GC     │   ║
+║   └──────────────────────────────────────────────┘   ║
+║                                                      ║
+║   ┌──────────────────────────────────────────────┐   ║
 ║   │  Memory Management  (Agent Context Swap)     │   ║
 ║   │  · Page Out/In (RAM ↔ SSD JSON Freeze)       │   ║
 ║   │  · Page Out/In (KV-Cache .safetensors)       │   ║
@@ -195,6 +203,38 @@ Return stdout/stderr                   Mount VFS (/workspace, /ore_tmp)
                                        Return output (+ KERNEL ERROR line)
 ```
 
+### 3. ORE-RPC & Stateful Actor Lifecycle (`/rpc`, `/rpc/spawn`)
+
+```text
+Client (POST /rpc or POST /rpc/spawn) / Guest (ore_rpc_call)
+  │
+  ▼
+┌─────────────────────────────────────┐
+│ 1. AUTH, MANIFEST & RATE LIMIT       │  ore-server/src/handlers/rpc.rs
+│    Validate Bearer token + app_id   │  ore-core/src/rpc/rate_limiter.rs
+│    Check can_execute_wasm &         │
+│       allowed_tools                 │
+│    RpcRateLimiter token bucket      │
+│       (calls/sec + MB/sec)          │
+└──────────────┬──────────────────────┘
+               ▼
+┌─────────────────────────────────────┐
+│ 2. ROUTER (RpcManager::route_call)   │  ore-core/src/rpc/manager.rs
+│    · ore://local/res/<uuid>         │    -> Stateful Actor mailbox (1024 mpsc)
+│    · ore://<host>/res/<uuid> / http │    -> check_egress() + POST /rpc
+│    · <tool_name>                    │    -> Stateless WasmSandbox::execute_rpc
+└──────────────┬──────────────────────┘
+               ▼
+┌─────────────────────────────────────┐
+│ 3. MEMCPY OR STDIN/STDOUT FALLBACK   │  ore-core/src/sandbox/mod.rs
+│    If ore_alloc + target/handler:   │  ore-core/src/rpc/memcpy.rs
+│       set_fuel -> ore_alloc         │
+│       write_to_guest -> invoke      │
+│       read_from_guest -> ore_free   │
+│    Else: WASI STDIN/STDOUT fallback │
+└─────────────────────────────────────┘
+```
+
 ---
 
 ## Workspace Layout
@@ -228,7 +268,7 @@ ore-system/
 │   │   ├── state.rs         Master sandbox state & RAII Drop guards (TempDirGuard, ThreadJoinGuard)
 │   │   ├── cache.rs         AOT (.cwasm) compiler, metadata timestamp validator & mmap loader
 │   │   ├── vfs.rs           WASI capability directory mounting & UNC path sanitization
-│   │   ├── shims.rs         Host syscalls (ore::fetch, ore::fetch_async) & OS table
+│   │   ├── shims.rs         Host syscalls (ore::fetch, ore::fetch_async, ore_rpc_call) & OS table
 │   │   ├── portals/         Concurrent VFS IPC daemon (crypto.rs)
 │   │   └── net/             Layer 7 Egress Network Engine (fetch.rs, secrets.rs)
 │   ├── crypto.rs            VFS-mapped hardware cryptographic subsystem
@@ -237,6 +277,12 @@ ore-system/
 │   │   ├── linker_state.rs  Loaded plugins, handles, last error, free memory slabs
 │   │   ├── mmu.rs           MMU: memory.grow allocation, -fPIC C-ABI globals
 │   │   └── syscalls.rs      ore_dlopen / ore_dlsym / ore_dlclose / ore_dlerror
+│   ├── rpc/                 ORE-RPC & Stateful Actors
+│   │   ├── mod.rs           Subsystem exports
+│   │   ├── manager.rs       RpcManager (actor mailboxes, route_call, execute_parallel)
+│   │   ├── lease.rs         CapabilityUri, ActorLease, Idle-TTL GC & Touch-on-Call
+│   │   ├── memcpy.rs        RpcMemcpy (guest read/write, route envelope & batch framing)
+│   │   └── rate_limiter.rs  Token-bucket RPC call & bandwidth rate limiter
 │   └── inference/           Inference Engine Implementations
 │       ├── external/        External inference drivers
 │       │   └── ollama.rs    OllamaDriver (HTTP proxy to Ollama daemon)
@@ -271,17 +317,19 @@ ore-system/
 │   └── handlers/            Route handlers
 │       ├── system.rs        Health, ps, ls, agents, manifests, pull, load, expel
 │       ├── inference.rs     infer (POST /infer, stateful agents), run_user_inference (/run, streamed), Auto-RAG
-│       └── ipc.rs           Share/search, pipe branch/diff/merge, RAPTOR build, agent messaging
+│       ├── ipc.rs           Share/search, pipe branch/diff/merge, RAPTOR build, agent messaging
+│       └── rpc.rs           POST /rpc, POST /rpc/spawn, DELETE /rpc/res/:id
 ├── ore-cli/                 Interactive CLI tool (clap + dialoguer)
 │   ├── main.rs              Command dispatch + package downloads
 │   ├── cli.rs               Clap argument definitions
 │   ├── interactive.rs       Interactive wizards (init, manifest)
 │   ├── telemetry.rs         Dashboards for status, top, ps, ls
 │   ├── utils.rs             HTTP client helpers, token file reader
-│   └── syskit/              C and Zig SDK headers (ore.h, ore.zig) for ore-ld
-├── ore-sys/                 Rust SDK for ore-ld hosts and plugins
+│   └── syskit/              C and Zig SDK headers (ore.h, ore.zig) for ore-ld and ore-rpc
+├── ore-sys/                 Rust SDK for ore-ld and ore-rpc
 │   ├── host.rs              `Plugin` (load, get_func, close, last_error, Drop) + `ore_bind!` (feature "host")
-│   └── plugin.rs            `ore_export!` + no_std panic handler (feature "plugin")
+│   ├── plugin.rs            `ore_export!` + no_std panic handler (feature "plugin")
+│   └── rpc.rs               `ore_alloc`/`ore_free`, `Actor`, `call_*`, `ore_rpc_export*`, `ore_rpc_router!`
 ├── guests/                  Guest WebAssembly runtimes source and build pipelines
 │   ├── python/              CPython 3.12.3 WASI + _ore_module.c + Dockerfile.build + build.sh
 │   ├── quickjs/             QuickJS-NG v0.18.0 WASI + quickjs-ore.c/.h + build.sh
@@ -330,6 +378,7 @@ ore-system/
 5. **Layer 7 Network Isolation & Runtime Shims** - Pure compute sandboxes lack raw sockets. Ore routes egress HTTP requests through a Layer 7 proxy with manifest-enforced domain, method, and path rules (re-checked on every redirect hop), supported by CommonJS and Python WASI shims.
 6. **OS-Style Memory Management** - Idle agent conversational context and physical KV caches are serialized to the SSD (`memory/` directory) and restored on demand. Background memory compaction keeps context sizes bounded.
 7. **Driver Abstraction (HAL)** - The `InferenceDriver` trait provides an engine-agnostic boundary with 13 methods (11 required), enabling transparent swapping between Native Candle and Ollama backends.
+8. **Shared-Nothing RPC (`ore-rpc`)** - Separate Wasmtime `Store`s exchange binary frames through kernel-mediated `memcpy` (`ore_alloc`/`ore_free`) or stateful Actor mailboxes (`ore://` URIs), keeping fault boundaries intact while avoiding socket/JSON overhead.
 
 ---
 

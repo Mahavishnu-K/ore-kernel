@@ -146,11 +146,11 @@ The [`Makefile`](Makefile) wraps the common commands:
 
 | Crate | What it contains |
 |---|---|
-| [`ore-core`](ore-core/) | Kernel logic: scheduler, memory manager, sandbox, `ore-ld` linker, IPC, firewall, inference drivers |
+| [`ore-core`](ore-core/) | Kernel logic: scheduler, memory manager, sandbox, `ore-ld` linker, `ore-rpc`, IPC, firewall, inference drivers |
 | [`ore-server`](ore-server/) | The Axum daemon: routes, handlers, execution modes, runtime shims |
 | [`ore-cli`](ore-cli/) | The `ore` command, including the `mktool` compiler and the C/Zig SDK headers |
 | [`ore-common`](ore-common/) | Types shared by every crate: protocol, manifest schema, config, paths, constants |
-| [`ore-sys`](ore-sys/) | Rust SDK for writing `ore-ld` hosts and plugins |
+| [`ore-sys`](ore-sys/) | Rust SDK for `ore-ld` hosts/plugins and `ore-rpc` cartridges |
 
 For how the pieces fit together, read [Architecture](docs/architecture.md) and the [Kernel Internals](docs/kernel-internals/) docs before changing a subsystem.
 

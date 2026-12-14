@@ -37,12 +37,13 @@ The kernel loads them from `<ore_dir>/runtimes/` on each execution and caches th
 │    Python: python/_ore_module.c   (built-in module _ore)   │
 │    QuickJS: quickjs/quickjs-ore.c (globalThis.__ore__)     │
 └─────────────────────────────┬──────────────────────────────┘
-                              │ WASM import: ore::fetch / ore::fetch_async
+                              │ WASM imports: ore::fetch / fetch_async (HTTP)
+                              │               env::ore_rpc_* (cross-sandbox RPC)
                               ▼
 ┌────────────────────────────────────────────────────────────┐
 │                  ORE KERNEL (RUST HOST)                    │
-│    ore-core/src/sandbox/shims.rs                           │
-│    egress firewall ([[network.rules]]) → HTTP → /ore_tmp   │
+│    ore-core/src/sandbox/shims.rs + ore-core/src/rpc/       │
+│    egress firewall ([[network.rules]]) & RpcMemcpy bridge  │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -59,8 +60,10 @@ Both host functions take `(method, url, headers, body, filename)` as pointer/len
 
 | Runtime | Exposed as | Source |
 |---|---|---|
-| Python | built-in module `_ore`: `_ore.fetch(...)`, `_ore.fetch_async(...)` | `python/_ore_module.c` |
-| JavaScript | global `__ore__`: `__ore__.fetch(...)`, `__ore__.fetchAsync(...)` | `quickjs/quickjs-ore.c` |
+| Python | built-in module `_ore`: `fetch`, `fetch_async`, `rpc_call`, `rpc_spawn`, `rpc_close`, `rpc_parallel` (plus `ore_alloc` / `ore_free` exports) | `python/_ore_module.c` |
+| JavaScript | global `__ore__`: `fetch`, `fetchAsync`, `rpcCall`, `rpcSpawn`, `rpcClose`, `rpcParallel` (plus `ore_alloc` / `ore_free` exports) | `quickjs/quickjs-ore.c` |
+
+**ORE-RPC bridge status:** Both C bridges declare the four `env::ore_rpc_*` imports (`ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_close`, `ore_rpc_parallel`) and export `ore_alloc`/`ore_free` for kernel `memcpy`. On the host side (`ore-core/src/sandbox/shims.rs`), `ore_rpc_call` is registered today, while `ore_rpc_spawn`, `ore_rpc_close`, and `ore_rpc_parallel` host wrappers are pending in `shims.rs` (HTTP callers can use `POST /rpc/spawn` and `DELETE /rpc/res/:id`; see [ORE-RPC Internals](../docs/kernel-internals/ore-rpc.md)). Also note that `quickjs/quickjs-ore.c` references `js_extract_bytes` and `malloc`/`free`, which still need defining/including before recompiling `system-js.wasm` with RPC support. The Python and JS preambles (`bootstrap.py`, `commonjs.js`) only wrap HTTP and CommonJS, with no high-level RPC wrapper classes.
 
 **Who uses it:** the bridge is the only way sandboxed scripts reach the network. The kernel's former file-based network portal (`/ore_tmp/.ore_network/`) has been removed.
 - **Python:** the kernel's preamble (`ore-server/shims/python/bootstrap.py`) sends `requests`, `httpx` and `urllib` through `_ore.fetch`, and `httpx.AsyncClient` through `_ore.fetch_async`.
@@ -178,7 +181,7 @@ print(_ore.fetch, _ore.fetch_async, zlib.compress(b"ore"))
 
 ## Modifying the linker bridge
 
-If you change the `ore::fetch` or `ore::fetch_async` signatures in `ore-core/src/sandbox/shims.rs`, you **must** update the matching declarations in both C files:
+If you change the `ore::fetch`, `ore::fetch_async`, or `env::ore_rpc_*` signatures in `ore-core/src/sandbox/shims.rs`, you **must** update the matching declarations in both C files:
 
 1. `guests/python/_ore_module.c`
 2. `guests/quickjs/quickjs-ore.c`

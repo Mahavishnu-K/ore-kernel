@@ -67,15 +67,15 @@ The embedder is the slow part: everything except writing new text runs in millis
 
 Agents need tools, and tools are usually written in a different language from the agent. Today the choice is between a container (safe, but every call is serialized over a socket) and a native library (fast, but a crash takes the agent down and you rebuild it for every platform).
 
-Ore adds a third option. A **nano-service** is a tool compiled to WebAssembly and run inside the Ore process. It is isolated like a service and called like a library. There are two kinds:
+Ore adds a third option. A **nano-service** is a tool compiled to WebAssembly and run inside the Ore process. It is isolated like a service and called like a library:
 
-| | Container / microservice | Native FFI | Ore tool (`.wasm`) | Ore plugin (`.wasi.so`) |
-|---|---|---|---|---|
-| **Isolation** | Process + namespaces | None | WebAssembly sandbox | Sandboxed from the kernel and OS; **shares memory with its host module** |
-| **Passing data** | Serialize over a socket | Pointer | stdin / stdout / files | Pointer into shared linear memory |
-| **Start-up** | Hundreds of ms to seconds | `dlopen` | ~10 ms (AOT `.cwasm`) | Compile + instantiate on `ore_dlopen` |
-| **When it crashes** | Container exits | Host process dies | Trap; kernel keeps running | Trap aborts the host's execution; kernel keeps running |
-| **Portability** | Image per architecture | Build per OS and architecture | One `.wasm` runs everywhere | One `.wasi.so` runs everywhere |
+| | Container / microservice | Native FFI | Ore tool (`.wasm`) | Ore RPC / Actor (`ore-rpc`) | Ore plugin (`.wasi.so`) |
+|---|---|---|---|---|---|
+| **Isolation** | Process + namespaces | None | WebAssembly sandbox | Shared-nothing separate `Store`s | Sandboxed from kernel & OS; **shares memory with host** |
+| **Passing data** | Serialize over a socket | Pointer | stdin / stdout / files | Kernel `memcpy` (`ore_alloc`/`ore_free`) or `STDIN` fallback | Pointer into shared linear memory |
+| **Start-up** | Hundreds of ms to seconds | `dlopen` | ~10 ms (AOT `.cwasm`) | ~10 ms (stateless) or **0 ms warm Actor RAM** (`ore://` URI) | Compile + instantiate on `ore_dlopen` |
+| **When it crashes** | Container exits | Host process dies | Trap; kernel keeps running | Trap; caller & kernel keep running | Trap aborts the host's execution; kernel keeps running |
+| **Portability** | Image per architecture | Build per OS and architecture | One `.wasm` runs everywhere | One `.wasm` runs everywhere | One `.wasi.so` runs everywhere |
 
 ### Sandboxed tools (`.wasm`)
 
@@ -200,6 +200,17 @@ The calls are `dlopen`-*style*, so porting existing C plugin code is mostly mech
 
 More: [Polyglot Memory Fusion internals](docs/kernel-internals/polyglot-memory-fusion.md) · [Building plugins](docs/building-plugins.md)
 
+### Shared-Nothing RPC & Stateful Actors (`ore-rpc`)
+
+When tools shouldn't share linear memory—or need to stay warm in RAM across HTTP requests—**`ore-rpc`** isolates each tool in its own Wasmtime `Store` and exchanges binary payloads via kernel-mediated `memcpy` (`ore_alloc` / `ore_free`):
+
+- **Stateless & fallback execution (`POST /rpc`, `ore_rpc_call`):** Routes binary payloads directly to a function export or universal multi-route `ore_rpc_handler`, automatically falling back to `STDIN`/`STDOUT` for standard WASI tools that lack `ore_alloc`.
+- **Stateful Actors (`POST /rpc/spawn` → `ore://local/res/<uuid>`):** Keeps a live `LiveRpcInstance` in RAM behind a bounded 1,024-message Tokio `mpsc` mailbox, refilling its fuel tank per call and reclaiming idle actors after `[rpc_limits].actor_idle_ttl_secs` (or immediately via `DELETE /rpc/res/:id`).
+- **Rate limits & parallel fan-out:** `[rpc_limits]` enforces per-agent calls/sec (`max_rpc_calls_per_second`) and bandwidth (`max_rpc_bandwidth_mb_per_second`) token buckets, and `execute_parallel` scales worker threads to the host's CPU count.
+- **SDKs across languages:** `ore-sys::rpc` (`ore_rpc_export*!`, `ore_rpc_router!`, `call_raw`/`call_json`/`call_bincode`, `Actor`) for Rust, `ore.h` (`ORE_RPC_EXPORT`, `ore_rpc_call`) for C/C++, and `ore.zig` (`rpcCall`, `packRpcReturn`) for Zig—injected automatically by `ore mktool`.
+
+More: [ORE-RPC internals](docs/kernel-internals/ore-rpc.md) · [Building ORE-RPC tools](docs/building-rpc-tools.md) · [API Reference](docs/api-reference.md#rpc-routes)
+
 ## Features
 
 | Feature | Description |
@@ -208,6 +219,7 @@ More: [Polyglot Memory Fusion internals](docs/kernel-internals/polyglot-memory-f
 | **KV-cache paging** | An agent's chat history and KV cache are written to `.safetensors` on disk when it goes idle and restored on its next turn. Background compaction caps disk usage. |
 | **WebAssembly sandbox & Inception** | Tools in eight languages and autonomous dynamic scripts (Python, JS, TS) run in-process under `wasmtime`, with CPU fuel limits, scoped VFS mounts, zero-RAM AOT caching (`.cwasm`), and sync/async Layer 7 egress host syscalls (`ore::fetch`, `ore::fetch_async`). [Details ↓](#sandboxed-tools-wasm) |
 | **`ore-ld` dynamic linker** | Plugins are linked into a running WebAssembly host and share its memory, so data is passed by pointer. [Details ↓](#memory-fusion-with-ore-ld) |
+| **`ore-rpc` & Stateful Actors** | Shared-nothing cross-sandbox binary `memcpy`, multi-route handlers, persistent `ore://` Actors in RAM, and `[rpc_limits]` rate limiting. [Details ↓](#shared-nothing-rpc--stateful-actors-ore-rpc) |
 | **Agent manifests** | Each agent has a TOML manifest listing the models, files, network domains, tools, and IPC channels it may use, plus a token-per-minute rate limit. Requests are checked against it on every call. |
 | **Cognitive MMU (Semantic Bus)** | Shared agent memory in named pipes, with no external database. Hybrid search (BM25 + dense vectors, fused with RRF), `fact` / `skill` / `directive` memory tiers, sentence-window chunks, and copy-on-write branches that agents merge only after review. Large pipes move automatically from RAM to `int8` + memory-mapped storage. Optional HyDE, CRAG web fallback, and RAPTOR summary trees. Persistence is crash-safe. [Internals](docs/kernel-internals/ipc-and-semantic-bus.md) |
 | **Native inference** | Pure-Rust GGUF inference via [Candle](https://github.com/huggingface/candle) for Llama, Qwen2, Qwen3, and Qwen3-MoE on CPU, CUDA, or Metal. Ollama is supported as an alternative backend. |
@@ -302,7 +314,7 @@ flowchart TB
         fw["Context firewall<br/>(PII redaction, injection heuristics)"]
         sched["GPU scheduler<br/>(leases, VRAM admission, LRU eviction)"]
         mem["Memory manager<br/>(KV-cache page in / out)"]
-        sandbox["WASM sandbox + ore-ld<br/>(fuel, VFS, egress proxy)"]
+        sandbox["WASM sandbox + ore-ld + ore-rpc<br/>(fuel, VFS, egress proxy, actors)"]
         ipc["IPC + Cognitive MMU<br/>(messages, hybrid search, CoW pipes)"]
         auth --> fw --> sched --> mem
         auth --> sandbox
@@ -321,11 +333,11 @@ flowchart TB
 
 | Crate / Directory | Role |
 |---|---|
-| [`ore-core`](ore-core/) | Kernel logic: scheduler, memory manager, sandbox, linker, IPC, firewall, inference drivers |
+| [`ore-core`](ore-core/) | Kernel logic: scheduler, memory manager, sandbox, linker, `ore-rpc`, IPC, firewall, inference drivers |
 | [`ore-server`](ore-server/) | Axum HTTP daemon, request handlers, execution modes |
 | [`ore-cli`](ore-cli/) | The `ore` command: setup, model management, manifests, `mktool` compiler |
 | [`ore-common`](ore-common/) | Shared types, protocol, config, and manifest schema |
-| [`ore-sys`](ore-sys/) | Rust SDK for writing `ore-ld` hosts and plugins |
+| [`ore-sys`](ore-sys/) | Rust SDK for `ore-ld` hosts/plugins and `ore-rpc` cartridges |
 | [`guests/`](guests/) | WebAssembly guest runtimes (`system-py`, `system-js`), native C bridges, and build pipelines |
 
 ## Documentation
@@ -340,7 +352,8 @@ flowchart TB
 | [Security Model](docs/security-model.md) | Threat model and what each layer does and doesn't protect against |
 | [Benchmarks](docs/benchmarks.md) | Measured search, memory and retrieval-quality results, and how to reproduce them |
 | [Guest Runtimes](guests/README.md) | Inception execution engines (`system-py`, `system-js`), native C bridge, and builds |
-| [Building Plugins](docs/building-plugins.md) · [Extending Ore](docs/extending-ore.md) | Writing `ore-ld` plugins, drivers, and model architectures |
+| [Building Plugins](docs/building-plugins.md) · [Building RPC Tools](docs/building-rpc-tools.md) | Writing `ore-ld` plugins and `ore-rpc` cartridges / Stateful Actors |
+| [Extending Ore](docs/extending-ore.md) | Adding inference drivers, model architectures, and firewall rules |
 | [Kernel Internals](docs/kernel-internals/) | Subsystem-by-subsystem deep dives |
 
 ## Prior Art & Research Inspirations

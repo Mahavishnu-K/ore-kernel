@@ -5,6 +5,8 @@
 
 Memory Fusion lets a **host tool** load pre-compiled WebAssembly plugins (`.wasi.so`) at runtime with the Ore dynamic linker, `ore-ld`. The plugin is linked into the host's own linear memory, so the host passes it pointers instead of serialized data, and the plugin mutates the host's buffers in place.
 
+> **Looking for shared-nothing RPC or Stateful Actors instead?** If your tools shouldn't share linear memory or need to stay warm across HTTP requests, see [Building ORE-RPC Tools](./building-rpc-tools.md).
+
 For how the linker works internally, see [Polyglot Memory Fusion](./kernel-internals/polyglot-memory-fusion.md).
 
 ---
@@ -184,7 +186,7 @@ Pass **pointers and lengths to plain data**: bytes, integers, floats, or `repr(C
 
 ### Building the Host
 
-Use `--host` when your tool **loads** plugins. It exports the host's function table to the kernel so `ore-ld` can extend it. Tools that don't use plugins don't need the flag.
+Use `--host` when your tool **loads** plugins. It adds `--import-table` so `ore-ld` can extend the host's function table. Standard tools don't need `--host` unless they call `ore_dlopen`, though `ore mktool` still injects `ore.h` / `ore.zig` / `ore-sys` and passes `--export-dynamic` on standard builds for [ORE-RPC](./building-rpc-tools.md).
 
 ```bash
 ore mktool host_agent.rs --host     # single file

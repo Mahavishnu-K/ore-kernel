@@ -63,7 +63,7 @@ Controls the Semantic Bus garbage collector, which runs every hour.
 
 **How the background loop works:** a `tokio::spawn` task in `ore-server/src/main.rs` wakes **every minute**:
 
-- Every tick, it calls `driver.flush_idle_memory(5)`, which unloads an engine that's been idle for more than 5 minutes.
+- Every tick, it calls `driver.flush_idle_memory(5)`, which unloads an engine that's been idle for more than 5 minutes, and `sandbox.rpc_manager.sweep_idle_actors()`, which reclaims idle Stateful RPC Actors whose empty-mailbox `actor_idle_ttl_secs` has elapsed.
 - Every 60th tick (hourly), it calls `SemanticBus::run_garbage_collection()`, which walks the embedding cache and all memory pipes and evicts entries older than their TTL. Empty pipes are pruned.
 
 Source: [`ore-server/src/main.rs`](../ore-server/src/main.rs) · [`ore-core/src/ipc/semantic.rs`](../ore-core/src/ipc/semantic.rs)

@@ -86,6 +86,13 @@ confidence_threshold = 0.70       # Below this, run the CRAG fallback tool
 crag_fallback_tool = "web_search" # WASM tool for live knowledge (must be in allowed_tools)
 vector_mode = "auto"              # "auto" | "hot_simd" | "sq8_nvme" | "pq_recompute"
 max_hot_chunks = 10000            # Mode A size before migrating to Mode C
+
+# ─── RPC Limits (ORE-RPC) ────────────────────────
+[rpc_limits]
+max_rpc_calls_per_second = 1000         # Token-bucket rate limit on RPC calls
+max_rpc_bandwidth_mb_per_second = 500   # Max RPC payload bandwidth (MB/s)
+max_concurrent_processes = "auto"       # "auto" (host CPU count) or positive integer
+actor_idle_ttl_secs = 300               # Idle Stateful Actor GC TTL (0 = pinned forever)
 ```
 
 ---
@@ -219,6 +226,17 @@ Retrieval settings for the [Cognitive MMU](./kernel-internals/ipc-and-semantic-b
 
 `/ipc/search` requests can override `enable_hybrid`, `enable_hyde`, `confidence_threshold`, and `crag_fallback_tool` per call.
 
+### `[rpc_limits]`
+
+Rate-limiting, concurrency, and Stateful Actor lifecycle settings for [ORE-RPC](./kernel-internals/ore-rpc.md). Every field is optional and defaults to the values below.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `max_rpc_calls_per_second` | u32 | `1000` | Maximum sustained RPC calls per second (token-bucket refill rate). Cannot be `0` |
+| `max_rpc_bandwidth_mb_per_second` | u32 | `500` | Maximum sustained RPC payload bandwidth in MiB/sec. Cannot be `0` |
+| `max_concurrent_processes` | string | `"auto"` | Worker pool limit for parallel RPC fan-out (`execute_parallel`): `"auto"` uses the host's physical CPU count (`HostTelemetry.cpu_count`), or provide a positive integer string such as `"8"` |
+| `actor_idle_ttl_secs` | u64 | `300` | Seconds an idle Stateful Actor stays in RAM with an empty mailbox before the background GC sweeps it. Set to `0` to pin the Actor in RAM permanently until explicitly closed |
+
 ---
 
 ## Loading and Validation
@@ -239,6 +257,7 @@ Validation rules (`AppManifest::validate`):
   - the `domain` cannot be `"*"`;
   - each header name must be a valid HTTP header token, and not one that controls the request itself (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`, `Proxy-Connection`);
   - every `${...}` placeholder must be closed and name an `ORE_SECRET_[A-Z0-9_]+` secret.
+- **ORE-RPC limits:** `max_rpc_calls_per_second` and `max_rpc_bandwidth_mb_per_second` cannot be `0`; `max_concurrent_processes` must be `"auto"` (case-insensitive) or a positive integer (`>= 1`).
 
 ---
 
@@ -369,6 +388,12 @@ allowed_agent_targets = ["writer_agent"]
 allowed_semantic_pipes = ["research_papers", "rust_docs"]
 semantic_persistence = true
 allow_time_decay = false
+
+[rpc_limits]
+max_rpc_calls_per_second = 1000
+max_rpc_bandwidth_mb_per_second = 500
+max_concurrent_processes = "auto"
+actor_idle_ttl_secs = 300
 ```
 
 ---
