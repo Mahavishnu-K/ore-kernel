@@ -89,5 +89,5 @@ def confidence_signals(run: EvalRun) -> dict:
         fused = top_score(run.results["hybrid"][q.id])
         signals["dense"][q.id] = dense
         signals["hybrid_fused"][q.id] = fused
-        signals["kernel_gate"][q.id] = max(dense, fused)
+        signals["kernel_gate"][q.id] = dense
     return signals

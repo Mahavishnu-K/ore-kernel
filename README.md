@@ -47,21 +47,23 @@ Saved caches also survive restarts, so an agent can pick up a long conversation 
 
 ### Shared agent memory (Cognitive MMU)
 
-Agents share knowledge through the kernel's built-in vector store, with no separate database or message broker to run:
+Agents share knowledge through the kernel's built-in vector store, with no separate database, message broker, or orchestration glue:
 
 | Ryzen 7 5800HS, 16 GB RAM, CPU only | Result |
 |---|---:|
 | Hybrid search (BM25 + dense), 10,000 chunks, 768-dim, in-process | 3.94 ms |
 | Hybrid search over HTTP, 5,000 chunks, p50 | 10.8 ms |
-| 16 agents searching one pipe at once | 389 searches/s |
+| Mode C search (SQ8 int8 + mmap NVMe, 75% RAM savings), 2,000 chunks | 7.1 ms |
+| 16 agents searching one pipe concurrently | 389 searches/s |
 | Agent-to-agent message round trip (send + receive) | 4.7 ms |
 | CoW branch of a 5,000-chunk pipe, over HTTP | 7.2 ms |
+| Autonomous CRAG self-healing (sandbox boot + web fetch + re-embed) | **2.8 s** |
 | Retrieval on 107 labelled queries, hybrid: Recall@5 / MRR | 0.94 / 0.844 |
 | Exact IDs and error codes, Recall@1: dense → hybrid | 0.25 → **0.88** |
 | Ingesting new knowledge (cold, Nomic 768-dim) | 12.7 chunks/s |
 | Re-sharing cached knowledge (warm, zero compute) | **31,083 chunks/s** |
 
-The embedder is the slow part: everything except writing new text runs in milliseconds. Methodology, every table and the known gaps are in **[docs/benchmarks.md](docs/benchmarks.md)**; the suite that produced them is [`examples/ipc_mmu/`](examples/ipc_mmu/).
+Cold embedding is the compute-heavy step; everything else (search, branching, message passing, and sandboxed tool fallbacks) runs in milliseconds. Methodology, full test tables, and known gaps are documented in **[docs/benchmarks.md](docs/benchmarks.md)**; the reproduction suite is in [`examples/ipc_mmu/`](examples/ipc_mmu/).
 
 ## Nano-services: tools without containers
 

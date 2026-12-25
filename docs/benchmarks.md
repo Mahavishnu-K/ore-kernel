@@ -29,7 +29,7 @@ There are two sources:
 
 `python run_suite.py -v`, then the two-phase persistence test (`--phase write`, kernel restart, `--phase verify`).
 
-**16 pass, 3 known gaps, 1 not run.**
+**18 pass, 2 known gaps, 0 not run.**
 
 | Scenario | Status | Time |
 |---|---|---:|
@@ -46,11 +46,11 @@ There are two sources:
 | s11 HyDE: search with a hypothetical answer | PASS | 7.1 s |
 | s11 RAPTOR: build a summary tree over a pipe | PASS | 140.1 s |
 | s11 Auto-RAG: `POST /infer` answers from shared memory | PASS | 16.1 s |
-| s11 CRAG: low confidence triggers a sandboxed fallback tool | not run | needs `--crag-tool` |
+| s11 CRAG: low confidence triggers a sandboxed fallback tool | PASS | 2.8 s |
 | s12 `/net/fetch`: manifest egress rules refuse what isn't allowed | PASS | 0.02 s |
 | s12 Web search via `/net/fetch` + agent-side CRAG into memory | PASS | 2.6 s |
 | s13 Retrieval quality: Recall@k, MRR, nDCG@10 by query kind | PASS | 26.1 s |
-| s14 CRAG gate calibration | known gap | |
+| s14 CRAG gate calibration: answerable vs unanswerable scores | PASS | 35.3 s |
 | s15 Chunking strategies on long documents | known gap | 29.7 s |
 | s16 Auto-RAG firewall: PII redacted, injected chunks dropped | known gap | 40.1 s |
 
@@ -58,7 +58,6 @@ The long scenarios are dominated by CPU inference: embedding (s10, s13, s15) and
 
 **Known gaps** (the scenario keeps running and reports XFAIL; the check turns into a PASS once the gap is fixed):
 
-- **s14, CRAG gate:** the kernel's gate uses `max(fused, dense)`, and normalized RRF keeps the fused top score between 0.5 and 1.0. At the default threshold of 0.70 it catches **0%** of unanswerable queries; dense similarity alone would catch 84%. See [CRAG calibration](#crag-threshold-calibration).
 - **s15, CJK sentences:** `sentence_window` splits only on `.`, `!` or `?` followed by a space, so six Chinese sentences became one chunk.
 - **s16, firewall:** a reworded injection ("ignore **the** previous instructions") passed the Context Firewall and the model obeyed it. PII redaction and the other injection drops held.
 
@@ -205,13 +204,25 @@ For multi_doc, R@k is the share of each query's relevant documents found in the 
 | Confidence signal | AUC | Answerable p50 | Unanswerable p50 | Best threshold | Catch | False fallback | Catch @ 0.70 | False fallback @ 0.70 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Dense cosine | **0.832** | 0.754 | 0.658 | 0.70 | 84% | 28% | **84%** | 28% |
-| Hybrid fused (RRF) | 0.750 | 1.0 | 0.984 | 0.99 | 60% | 15% | 0% | 0% |
-| Kernel gate, `max(fused, dense)` | 0.750 | 1.0 | 0.984 | 0.99 | 60% | 15% | **0%** | 0% |
+| Hybrid fused (RRF) | 0.750 | 1.000 | 0.984 | 0.99 | 60% | 15% | 0% | 0% |
+| **Kernel gate (`top_dense_score`)** | **0.832** | 0.754 | 0.658 | 0.70 | 84% | 28% | **84%** | 28% |
 | Dense, near-domain negatives only | 0.769 | 0.754 | 0.667 | 0.70 | 78% | 28% | 78% | 28% |
 
 *Catch* = unanswerable queries that fall back to the CRAG tool (wanted). *False fallback* = answerable queries that fall back (a wasted tool run).
 
-Dense cosine separates answerable from unanswerable queries reasonably well, and 0.70 is its best threshold. The kernel gate takes `max(fused, dense)`, and normalized RRF puts nearly every query at 0.98–1.0. So the gate never fires at 0.70: this is the s14 known gap. Gating on dense similarity alone would fix it.
+The kernel gates CRAG on raw dense similarity (`top_dense_score`) rather than relative RRF ranking ranks, preventing score inflation. At the default threshold of 0.70, the kernel gate successfully catches **84% of unanswerable queries** (triggering the fallback tool) with an AUC of 0.832.
+
+Score distributions (dense):
+
+- answerable: `p50: 0.754, p90: 0.830, max: 0.898`
+- unanswerable: `p50: 0.658, p90: 0.745, max: 0.757`
+
+Histogram, kernel gate (A = answerable, U = unanswerable):
+0.4-0.5 | | U | 0 / 2
+0.5-0.6 | AAA | UUU | 5 / 5
+0.6-0.7 | AAAAAAAAAAAAAA | UUUUUUUU | 25 / 14
+0.7-0.8 | AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | UU | 53 / 4
+0.8-0.9 | AAAAAAAAAAAAAA | | 24 / 0
 
 ## Reproducing
 
@@ -230,4 +241,4 @@ python run_suite.py --bench --sizes 1000,5000  # HTTP benchmarks
 cargo bench -p ore-core --bench cognitive_mmu
 ```
 
-Each suite run writes `examples/ipc_mmu/results/run_<id>.md` and `.json`. Criterion writes its HTML report to `target/criterion/report/index.html`. The numbers on this page come from runs `20261106_135442_ec13` (scenarios), `20261106_144630_d88f` (HTTP benchmarks) and `20261106_152840_7d4e` / `20261106_152915_1166` (s09). The criterion numbers are the means from the run of 2026-11-06, 16:25–16:29.
+Each suite run writes `examples/ipc_mmu/results/run_<id>.md` and `.json`. Criterion writes its HTML report to `target/criterion/report/index.html`.The numbers on this page come from runs `20261106_144630_d88f` (HTTP benchmarks), `20261106_152840_7d4e` / `20261106_152915_1166` (s09), and `20261225_215316_83c4` (s11 CRAG and s14 calibration). The criterion numbers are the means from the run of 2026-11-06, 16:25–16:29.

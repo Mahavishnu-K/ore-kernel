@@ -89,12 +89,14 @@ def crag(ctx):
     results = c.search(
         CRAG,
         pipe,
-        "latest status of the Lighthouse rollout",
+        "Rust programming language creator",
         top_k=5,
         confidence_threshold=0.99,
         crag_fallback_tool=tool,
     )
     rescued = [r for r in results if r["is_crag_fallback"]]
+    if rescued:
+        ctx.log(f"WIKIPEDIA RESCUE DATA: {rescued[0]['text']}")
     ctx.metric("fallback_chunks", len(rescued))
     ctx.expect(rescued, f"no CRAG fallback result: tool '{tool}' failed, printed nothing, or isn't in mmu_crag's allowed_tools")
     ctx.expect("KERNEL ERROR" not in rescued[0]["text"], "a failed tool run was stored as knowledge")

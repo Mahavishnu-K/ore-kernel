@@ -654,9 +654,9 @@ pub async fn sys_search_context(
         )
         .await;
 
-    // CRAG CONFIDENCE GATE & FALLBACK EXECUTION
+    // CRAG CONFIDENCE GATE & FALLBACK EXECUTION (Calibrated Metric)
     let mut crag_rescued = false;
-    let confidence = outcome.top_fused_score.max(outcome.top_dense_score);
+    let confidence = outcome.top_dense_score;
     if confidence < confidence_threshold
         && let Some(tool_name) = crag_fallback_tool.as_ref()
     {

@@ -80,8 +80,7 @@ def run(ctx):
     ctx.log(f"kernel gate at {DEFAULT_THRESHOLD}: catch {gate.at_default[0]:.0%}, false fallback {gate.at_default[1]:.0%}")
 
     ctx.expect(dense.auc >= 0.75, f"dense similarity barely separates answerable from unanswerable (AUC {dense.auc:.3f})")
-    ctx.known_gap(
-        gate.at_default[0] >= 0.5,
-        f"kernel CRAG gate catches {gate.at_default[0]:.0%} of unanswerable queries at {DEFAULT_THRESHOLD} "
-        f"(dense alone would catch {dense.at_default[0]:.0%}); normalized RRF keeps the top score at 0.5-1.0",
+    ctx.expect(
+        gate.at_default[0] >= 0.5, 
+        f"kernel CRAG gate must catch unanswerable queries, caught {gate.at_default[0]:.0%}"
     )

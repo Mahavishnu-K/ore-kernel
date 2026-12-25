@@ -314,7 +314,7 @@ async fn ground_prompt(
     let mut outcome = search().await;
 
     // D. CRAG: calibirated confidence gate check, low confidence -> fetch live knowledge, then search again
-    let confidence = outcome.top_fused_score.max(outcome.top_dense_score);
+    let confidence = outcome.top_dense_score;
     if confidence < manifest.rag.confidence_threshold
         && let Some(tool) = &manifest.rag.crag_fallback_tool
     {
