@@ -218,11 +218,16 @@ Score distributions (dense):
 - unanswerable: `p50: 0.658, p90: 0.745, max: 0.757`
 
 Histogram, kernel gate (A = answerable, U = unanswerable):
-0.4-0.5 | | U | 0 / 2
-0.5-0.6 | AAA | UUU | 5 / 5
-0.6-0.7 | AAAAAAAAAAAAAA | UUUUUUUU | 25 / 14
-0.7-0.8 | AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | UU | 53 / 4
-0.8-0.9 | AAAAAAAAAAAAAA | | 24 / 0
+
+```text
+Score   | Answerable (A)                 | Unanswerable (U)               | Count (A / U)
+--------+--------------------------------+--------------------------------+--------------
+0.4-0.5 |                                | U                              |   0 /   2
+0.5-0.6 | AAA                            | UUU                            |   5 /   5
+0.6-0.7 | AAAAAAAAAAAAAA                 | UUUUUUUU                       |  25 /  14
+0.7-0.8 | AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | UU                             |  53 /   4
+0.8-0.9 | AAAAAAAAAAAAAA                 |                                |  24 /   0
+```
 
 ## Reproducing
 
