@@ -120,6 +120,7 @@ impl WasmSandbox {
 
         shims::register_ore_fetch(&mut linker, &host_tmp_dir, params)?;
         shims::register_ore_rpc(&mut linker)?;
+        shims::register_ore_stream(&mut linker)?;
 
         let (wasi_ctx, _, _) = vfs::build_wasi_context(&host_tmp_dir, params)?;
         let sandbox_state =

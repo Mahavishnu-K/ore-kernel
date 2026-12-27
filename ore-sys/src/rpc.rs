@@ -460,3 +460,72 @@ macro_rules! ore_rpc_router {
         }
     };
 }
+
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    pub fn ore_stream_open(target_ptr: *const u8, target_len: u32) -> i32;
+    pub fn ore_stream_write(stream_id: u32, data_ptr: *const u8, data_len: u32) -> i32;
+    pub fn ore_stream_read(stream_id: u32) -> u64;
+    pub fn ore_stream_close(stream_id: u32) -> i32;
+}
+
+pub struct Stream {
+    pub id: u32,
+}
+
+impl Stream {
+    /// Opens a backpressured streaming connection to a target tool.
+    pub fn open(target: &str) -> Result<Self, &'static str> {
+        let id = unsafe { ore_stream_open(target.as_ptr(), target.len() as u32) };
+        if id < 0 {
+            return Err("Failed to open stream or rate limited");
+        }
+        Ok(Self { id: id as u32 })
+    }
+
+    /// Inherits an incoming stream ID (used inside `ore_stream_export!`).
+    pub fn incoming(id: u32) -> Self {
+        Self { id }
+    }
+
+    /// Writes raw bytes to the stream. Automatically blocks if the receiver is too slow.
+    pub fn write(&self, data: &[u8]) -> Result<usize, &'static str> {
+        let res = unsafe { ore_stream_write(self.id, data.as_ptr(), data.len() as u32) };
+        if res < 0 {
+            return Err("Stream closed by remote peer");
+        }
+        Ok(res as usize)
+    }
+
+    /// Reads the next chunk of bytes. Blocks until data arrives. Returns empty vector on EOF.
+    pub fn read(&self) -> Vec<u8> {
+        let packed = unsafe { ore_stream_read(self.id) };
+        if packed == 0 {
+            return Vec::new();
+        }
+        unsafe { take_kernel_buffer(packed) }
+    }
+
+    pub fn close(self) {
+        unsafe {
+            ore_stream_close(self.id);
+        }
+    }
+}
+
+/// Router macro for accepting incoming Streams.
+#[macro_export]
+macro_rules! ore_stream_export {
+    (
+        fn $name:ident($arg:ident: $crate::rpc::Stream) {
+            $($body:tt)*
+        }
+    ) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ore_stream_handler(stream_id: u32) {
+            let $arg = $crate::rpc::Stream::incoming(stream_id);
+            { $($body)* };
+            // Auto-closes on drop (if we impl Drop, else manual close)
+        }
+    };
+}

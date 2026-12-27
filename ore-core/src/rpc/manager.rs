@@ -45,6 +45,7 @@ impl Drop for InFlightGuard {
 pub struct RpcManager {
     pub leases: LeaseManager,
     pub rate_limiter: RpcRateLimiter,
+    pub streams: crate::rpc::stream::StreamManager,
     actors: DashMap<String, ActorHandle>,
     active_processes: Arc<Mutex<HashMap<u32, String>>>,
 }
@@ -62,6 +63,7 @@ impl RpcManager {
             rate_limiter: RpcRateLimiter::new(),
             actors: DashMap::new(),
             active_processes: Arc::new(Mutex::new(HashMap::new())),
+            streams: crate::rpc::stream::StreamManager::new(),
         }
     }
 

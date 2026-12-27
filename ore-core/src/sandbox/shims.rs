@@ -2,9 +2,11 @@ use super::net::execute_ore_fetch;
 use super::params::ExecuteParams;
 use super::state::OreSandboxState;
 use crate::linker::HasLinkerState;
+use crate::rpc::stream::MAX_STREAM_CHUNK_BYTES;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use wasmtime::{AsContext, Caller, Extern, Linker, Memory, Store, Table, TableType};
 
 fn read_mem_bytes(mem: &Memory, caller: &impl AsContext, ptr: u32, len: u32) -> Option<Vec<u8>> {
@@ -40,30 +42,29 @@ fn parse_headers_json(headers_str: Option<&str>) -> Result<Option<HashMap<String
     }
 }
 
-/// Injects the `ore_rpc_call` host syscall into the Linker
+/// Injects the 4 ORE-RPC host syscalls (`ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_close`, `ore_rpc_parallel`) into the Linker.
 pub fn register_ore_rpc(linker: &mut Linker<OreSandboxState>) -> Result<()> {
+    //ore_rpc_call(target_ptr, target_len, func_ptr, func_len, data_ptr, data_len) -> u64
     linker.func_wrap(
         "env",
         "ore_rpc_call",
         |mut caller: Caller<'_, OreSandboxState>,
-         tool_ptr: u32, tool_len: u32,
-         func_ptr: u32, func_len: u32,
-         data_ptr: u32, data_len: u32| -> u64 {
-
+         target_ptr: u32,
+         target_len: u32,
+         func_ptr: u32,
+         func_len: u32,
+         data_ptr: u32,
+         data_len: u32|
+         -> u64 {
             let memory = match caller.get_export("memory") {
                 Some(Extern::Memory(mem)) => mem,
                 _ => return 0,
             };
 
-            let tool_name = match read_mem_string(&memory, &caller, tool_ptr, tool_len) {
+            let target = match read_mem_string(&memory, &caller, target_ptr, target_len) {
                 Some(s) => s,
                 None => return 0,
             };
-
-            if tool_name.contains('/') || tool_name.contains('\\') || tool_name.contains("..") {
-                crate::kprintln!("-> [ORE-RPC SECURITY] Path traversal blocked for tool '{}'", tool_name);
-                return 0;
-            }
 
             let func_name = match read_mem_string(&memory, &caller, func_ptr, func_len) {
                 Some(s) => s,
@@ -75,73 +76,344 @@ pub fn register_ore_rpc(linker: &mut Linker<OreSandboxState>) -> Result<()> {
                 None => return 0,
             };
 
-            crate::kprintln!("-> [ORE-RPC] Cross-Sandbox Bridge Requested: '{}' calling '{}'", tool_name, func_name);
+            let params = Arc::clone(&caller.data().params);
+            let engine = Arc::clone(&caller.data().sandbox);
 
-            // Inherit the exact permissions and manifest rules from the Parent Sandbox!
-            let mut child_params = (*caller.data().params).clone();
-
-            if !child_params.allowed_tools.contains(&tool_name) && !child_params.allowed_tools.contains(&"*".to_string()) {
+            // This charges exactly 1 call and `input_data.len()` bytes against the [rpc_limits].
+            if engine
+                .rpc_manager
+                .check_rate_limit(&params.app_id, input_data.len(), &params.rpc_limits)
+                .is_err()
+            {
+                // The rate limiter already logs the warning. We return 0 (NULL) to the guest.
                 return 0;
             }
 
-            child_params.tool_name = tool_name.clone();
-            child_params.wasm_path = ore_common::paths::get_tools_dir().join(format!("{}.wasm", tool_name));
-
-            if !child_params.wasm_path.exists() {
-                crate::kprintln!("-> [ORE-RPC ERROR] Target tool '{}' not found on disk.", tool_name);
-                return 0;
-            }
-
-            // SECURITY FIX 2: IPC Rate Limiting (Prevent Call-Bombing)
-            // (Assuming RateLimiter is passed into OreSandboxState; for now, we simulate the token charge)
-            crate::kprintln!("-> [ORE-RPC] Charging 100 IPC Tokens for cross-sandbox call...");
-            // if !caller.data().rate_limiter.check_and_add(&params.app_id, params.max_tokens_per_minute, 100) {
-            //     crate::kprintln!("-> [ORE-RPC SECURITY] Rate limit exceeded for Agent '{}'", params.app_id);
-            //     return 0;
-            // }
-
-            child_params.wasm_binary = std::fs::read(&child_params.wasm_path).unwrap_or_default();
-
-            // Extract the Engine
-            let engine = caller.data().sandbox.clone();
-
-            // EXECUTE NATIVE MEMCPY & RUN
-            let result_data = match engine.execute_rpc(child_params, &func_name, &input_data) {
+            let result_data = match engine.rpc_manager.route_call(
+                &engine,
+                &params,
+                &target,
+                &func_name,
+                &input_data,
+            ) {
                 Ok(data) => data,
                 Err(e) => {
-                    crate::kprintln!("-> [ORE-RPC ERROR] Execution failed: {}", e);
+                    crate::kprintln!("-> [ORE-RPC ERROR] {}", e);
                     return 0;
                 }
             };
 
-            // ALLOCATE MEMORY IN CALLER (Sandbox A) to return result!
-            let alloc_func = match caller.get_export("ore_alloc") {
-                Some(Extern::Func(f)) => f,
-                _ => {
-                    crate::kprintln!("-> [ORE-RPC FATAL] Host agent lacks ore_alloc() export. Cannot return RPC payload.");
-                    return 0;
-                }
+            write_bytes_to_caller(&mut caller, &memory, &result_data)
+        },
+    )?;
+
+    // ore_rpc_spawn(tool_ptr, tool_len) -> u64 (packed ptr/len of "ore://local/res/<uuid>")
+    linker.func_wrap(
+        "env",
+        "ore_rpc_spawn",
+        |mut caller: Caller<'_, OreSandboxState>, tool_ptr: u32, tool_len: u32| -> u64 {
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return 0,
             };
 
-            let alloc_typed = match alloc_func.typed::<u32, u32>(&caller) {
-                Ok(f) => f,
-                Err(_) => return 0,
+            let tool_name = match read_mem_string(&memory, &caller, tool_ptr, tool_len) {
+                Some(s) => s,
+                None => return 0,
             };
 
-            let out_ptr = match alloc_typed.call(&mut caller, result_data.len() as u32) {
-                Ok(ptr) => ptr,
-                Err(_) => return 0,
-            };
+            let params = Arc::clone(&caller.data().params);
+            let engine = Arc::clone(&caller.data().sandbox);
 
-            // WRITE RESULT BACK TO CALLER'S MEMORY
-            if memory.write(&mut caller, out_ptr as usize, &result_data).is_err() {
+            if engine
+                .rpc_manager
+                .check_rate_limit(&params.app_id, 0, &params.rpc_limits)
+                .is_err()
+            {
                 return 0;
             }
 
-            // Pack pointer (high 32) and length (low 32)
-            ((out_ptr as u64) << 32) | (result_data.len() as u64)
-        }
+            let uri = match engine
+                .rpc_manager
+                .spawn_actor(Arc::clone(&engine), &params, &tool_name)
+            {
+                Ok(u) => u.to_string(),
+                Err(e) => {
+                    crate::kprintln!("-> [ORE-RPC SPAWN ERROR] {}", e);
+                    return 0;
+                }
+            };
+
+            write_bytes_to_caller(&mut caller, &memory, uri.as_bytes())
+        },
     )?;
+
+    // ore_rpc_close(uri_ptr, uri_len) -> i32 (0 = closed, -1 = not found)
+    linker.func_wrap(
+        "env",
+        "ore_rpc_close",
+        |mut caller: Caller<'_, OreSandboxState>, uri_ptr: u32, uri_len: u32| -> i32 {
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return -1,
+            };
+
+            let uri_str = match read_mem_string(&memory, &caller, uri_ptr, uri_len) {
+                Some(s) => s,
+                None => return -1,
+            };
+
+            let engine = Arc::clone(&caller.data().sandbox);
+            if engine.rpc_manager.close_actor(&uri_str) {
+                0
+            } else {
+                -1
+            }
+        },
+    )?;
+
+    // ore_rpc_parallel(target_ptr, target_len, func_ptr, func_len, batch_ptr, batch_len) -> u64
+    linker.func_wrap(
+        "env",
+        "ore_rpc_parallel",
+        |mut caller: Caller<'_, OreSandboxState>,
+         target_ptr: u32,
+         target_len: u32,
+         func_ptr: u32,
+         func_len: u32,
+         batch_ptr: u32,
+         batch_len: u32|
+         -> u64 {
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return 0,
+            };
+
+            let target = match read_mem_string(&memory, &caller, target_ptr, target_len) {
+                Some(s) => s,
+                None => return 0,
+            };
+
+            let func_name = match read_mem_string(&memory, &caller, func_ptr, func_len) {
+                Some(s) => s,
+                None => return 0,
+            };
+
+            let batch_bytes = match read_mem_bytes(&memory, &caller, batch_ptr, batch_len) {
+                Some(b) => b,
+                None => return 0,
+            };
+
+            let payloads = match crate::rpc::RpcMemcpy::unpack_batch(&batch_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::kprintln!("-> [ORE-RPC PARALLEL ERROR] {}", e);
+                    return 0;
+                }
+            };
+
+            let params = Arc::clone(&caller.data().params);
+            let engine = Arc::clone(&caller.data().sandbox);
+
+            // Charge rate limiter for each item in the parallel batch
+            for item in &payloads {
+                if engine
+                    .rpc_manager
+                    .check_rate_limit(&params.app_id, item.len(), &params.rpc_limits)
+                    .is_err()
+                {
+                    return 0;
+                }
+            }
+
+            let outputs = match engine
+                .rpc_manager
+                .execute_parallel(&engine, &params, &target, &func_name, payloads)
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    crate::kprintln!("-> [ORE-RPC PARALLEL ERROR] {}", e);
+                    return 0;
+                }
+            };
+
+            let packed_out = crate::rpc::RpcMemcpy::pack_batch(&outputs);
+            write_bytes_to_caller(&mut caller, &memory, &packed_out)
+        },
+    )?;
+
+    Ok(())
+}
+
+/// Allocates a buffer of `data.len()` inside the calling Sandbox A via its `ore_alloc` export,
+/// writes `data` into Sandbox A's linear memory, and returns the packed `(ptr << 32) | len`.
+fn write_bytes_to_caller(
+    caller: &mut Caller<'_, OreSandboxState>,
+    memory: &Memory,
+    data: &[u8],
+) -> u64 {
+    if data.is_empty() {
+        return 0;
+    }
+
+    let alloc_func = match caller.get_export("ore_alloc") {
+        Some(Extern::Func(f)) => f,
+        _ => {
+            crate::kprintln!(
+                "-> [ORE-RPC FATAL] Host agent lacks ore_alloc() export. Cannot return RPC payload."
+            );
+            return 0;
+        }
+    };
+
+    let alloc_typed = match alloc_func.typed::<u32, u32>(&*caller) {
+        Ok(f) => f,
+        Err(_) => return 0,
+    };
+
+    let out_ptr = match alloc_typed.call(&mut *caller, data.len() as u32) {
+        Ok(ptr) => ptr,
+        Err(_) => return 0,
+    };
+
+    if memory.write(&mut *caller, out_ptr as usize, data).is_err() {
+        return 0;
+    }
+
+    // Pack pointer (high 32) and length (low 32)
+    ((out_ptr as u64) << 32) | (data.len() as u64)
+}
+
+pub fn register_ore_stream(linker: &mut Linker<OreSandboxState>) -> Result<()> {
+    // ore_stream_open(target_ptr, target_len) -> i32 (Stream ID)
+    linker.func_wrap(
+        "env",
+        "ore_stream_open",
+        |mut caller: Caller<'_, OreSandboxState>, target_ptr: u32, target_len: u32| -> i32 {
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return -1,
+            };
+            let target = match read_mem_string(&memory, &caller, target_ptr, target_len) {
+                Some(s) => s,
+                None => return -1,
+            };
+
+            let engine = Arc::clone(&caller.data().sandbox);
+            let params = Arc::clone(&caller.data().params);
+
+            // Rate limit check
+            if engine
+                .rpc_manager
+                .check_rate_limit(&params.app_id, 0, &params.rpc_limits)
+                .is_err()
+            {
+                return -7;
+            }
+
+            let (id_a, id_b) = engine.rpc_manager.streams.create_pair();
+            let target_tool = target.trim().trim_end_matches(".wasm").to_string();
+
+            // Spawn Sandbox B in the background and pass it `id_b`
+            std::thread::spawn(move || {
+                let mut child_params = (*params).clone();
+                child_params.tool_name = target_tool.clone();
+                child_params.wasm_path =
+                    ore_common::paths::get_tools_dir().join(format!("{}.wasm", target_tool));
+                child_params.wasm_binary =
+                    std::fs::read(&child_params.wasm_path).unwrap_or_default();
+
+                if let Ok(mut live) = engine.boot_rpc_instance(&child_params)
+                    && let Ok(handler) = live
+                        .instance
+                        .get_typed_func::<u32, ()>(&mut live.store, "ore_stream_handler")
+                {
+                    let _ = handler.call(&mut live.store, id_b);
+                }
+                // Auto-close stream B when handler finishes
+                engine.rpc_manager.streams.close(id_b);
+            });
+
+            id_a as i32
+        },
+    )?;
+
+    // ore_stream_write(stream_id, data_ptr, data_len) -> i32
+    linker.func_wrap(
+        "env",
+        "ore_stream_write",
+        |mut caller: Caller<'_, OreSandboxState>,
+         stream_id: u32,
+         data_ptr: u32,
+         data_len: u32|
+         -> i32 {
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return -1,
+            };
+
+            let data = match read_mem_bytes(&memory, &caller, data_ptr, data_len) {
+                Some(b) => b,
+                None => return -1,
+            };
+
+            let engine = Arc::clone(&caller.data().sandbox);
+
+            // --- THE CHUNKING ENGINE ---
+            // We slice large payloads into 1MB chunks to enforce physical RAM limits.
+            let mut total_written = 0;
+
+            for chunk in data.chunks(MAX_STREAM_CHUNK_BYTES) {
+                match engine.rpc_manager.streams.write(stream_id, chunk.to_vec()) {
+                    Ok(len) => {
+                        total_written += len;
+                    }
+                    Err(_) => {
+                        // Stream was closed by the receiver mid-transfer!
+                        if total_written == 0 {
+                            return -1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            total_written as i32
+        },
+    )?;
+
+    // ore_stream_read(stream_id) -> u64 (Packed Ptr/Len)
+    linker.func_wrap(
+        "env",
+        "ore_stream_read",
+        |mut caller: Caller<'_, OreSandboxState>, stream_id: u32| -> u64 {
+            let memory = match caller.get_export("memory") {
+                Some(Extern::Memory(mem)) => mem,
+                _ => return 0,
+            };
+            let engine = Arc::clone(&caller.data().sandbox);
+
+            let data = match engine.rpc_manager.streams.read(stream_id) {
+                Ok(d) if !d.is_empty() => d,
+                _ => return 0, // EOF or Error
+            };
+
+            write_bytes_to_caller(&mut caller, &memory, &data)
+        },
+    )?;
+
+    // ore_stream_close(stream_id) -> i32
+    linker.func_wrap(
+        "env",
+        "ore_stream_close",
+        |caller: Caller<'_, OreSandboxState>, stream_id: u32| -> i32 {
+            let engine = Arc::clone(&caller.data().sandbox);
+            engine.rpc_manager.streams.close(stream_id);
+            0
+        },
+    )?;
+
     Ok(())
 }
 

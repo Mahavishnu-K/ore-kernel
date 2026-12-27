@@ -8,8 +8,10 @@ pub mod lease;
 pub mod manager;
 pub mod memcpy;
 pub mod rate_limiter;
+pub mod stream;
 
 pub use lease::{CapabilityUri, LeaseManager, ResourceLease};
 pub use manager::RpcManager;
 pub use memcpy::RpcMemcpy;
 pub use rate_limiter::{ERR_RPC_RATE_LIMITED, RpcRateLimitError, RpcRateLimiter};
+pub use stream::StreamManager;

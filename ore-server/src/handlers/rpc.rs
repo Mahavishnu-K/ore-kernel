@@ -6,12 +6,14 @@
 //! - `DELETE /rpc/res/:id`: Fast-path RAII drop to immediately close a Stateful Actor and reclaim RAM.
 
 use crate::state::KernelState;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+use futures_util::{SinkExt, StreamExt};
 use ore_common::paths;
 use ore_core::sandbox::ExecuteParams;
 use std::sync::Arc;
@@ -199,6 +201,117 @@ pub async fn spawn_actor_handler(
             }
         }
     }
+}
+
+/// `GET /rpc/ws/:tool_name` - Serverless WebSocket API Gateway.
+/// Frontend clients connect here. Ore boots the `.wasm` tool, streams WS messages into WASM RAM,
+/// and streams WASM output back to the client in real-time.
+pub async fn websocket_stream_handler(
+    ws: WebSocketUpgrade,
+    Path(tool_name): Path<String>,
+    State(state): State<Arc<KernelState>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    // Resolve the calling application
+    let app_id = headers
+        .get("X-App-ID")
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
+    let manifest = state
+        .registry
+        .get_app(app_id)
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .clone();
+
+    if !manifest.execution.can_execute_wasm {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Verify tool permission
+    let clean_tool = tool_name.trim_end_matches(".wasm");
+
+    if !manifest.execution.allowed_tools.contains(&"*".to_string())
+        && !manifest
+            .execution
+            .allowed_tools
+            .iter()
+            .any(|t| t.trim().trim_end_matches(".wasm") == clean_tool)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Rate limit
+    if state
+        .sandbox
+        .rpc_manager
+        .check_rate_limit(app_id, 0, &manifest.rpc_limits)
+        .is_err()
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // Reuse the existing parameter builder
+    let params = build_caller_params(&manifest, clean_tool);
+
+    let (id_external, id_sandbox) = state.sandbox.rpc_manager.streams.create_pair();
+
+    let sandbox = Arc::clone(&state.sandbox);
+    let manager_clone = Arc::clone(&state.sandbox.rpc_manager);
+
+    // Boot the Sandbox in a background thread
+    std::thread::spawn(move || {
+        if let Ok(mut live) = sandbox.boot_rpc_instance(&params)
+            && let Ok(handler) = live
+                .instance
+                .get_typed_func::<u32, ()>(&mut live.store, "ore_stream_handler")
+        {
+            let _ = handler.call(&mut live.store, id_sandbox);
+        }
+        sandbox.rpc_manager.streams.close(id_sandbox);
+    });
+
+    // Upgrade the HTTP request to a WebSocket and bridge it to Tokio `mpsc`
+    Ok(ws.on_upgrade(move |socket| async move {
+        let (mut ws_tx, mut ws_rx) = socket.split();
+
+        // Read from WebSocket -> Write to Ore Sandbox
+        let m1 = manager_clone.clone();
+        let t1 = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                let data = match msg {
+                    Message::Binary(b) => b,
+                    Message::Text(t) => t.into_bytes(),
+                    _ => continue,
+                };
+                if m1.streams.write(id_external, data).is_err() {
+                    break; // Sandbox closed
+                }
+            }
+        });
+
+        // Read from Ore Sandbox -> Write to WebSocket
+        let m2 = manager_clone.clone();
+        let t2 = tokio::spawn(async move {
+            loop {
+                // Read from kernel stream (blocking OS thread, so wrap in spawn_blocking)
+                let m2_clone = m2.clone();
+                let data =
+                    match tokio::task::spawn_blocking(move || m2_clone.streams.read(id_external))
+                        .await
+                    {
+                        Ok(Ok(d)) if !d.is_empty() => d,
+                        _ => break, // EOF or Error
+                    };
+                if ws_tx.send(Message::Binary(data)).await.is_err() {
+                    break; // Client disconnected
+                }
+            }
+        });
+
+        let _ = tokio::join!(t1, t2);
+        manager_clone.streams.close(id_external);
+    }))
 }
 
 /// `DELETE /rpc/res/:id` — Fast-Path RAII Drop for a Stateful Actor
