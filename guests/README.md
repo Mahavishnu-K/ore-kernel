@@ -38,7 +38,7 @@ The kernel loads them from `<ore_dir>/runtimes/` on each execution and caches th
 │    QuickJS: quickjs/quickjs-ore.c (globalThis.__ore__)     │
 └─────────────────────────────┬──────────────────────────────┘
                               │ WASM imports: ore::fetch / fetch_async (HTTP)
-                              │               env::ore_rpc_* (cross-sandbox RPC)
+                              │               env::ore_rpc_* / ore_stream_* (RPC & streaming)
                               ▼
 ┌────────────────────────────────────────────────────────────┐
 │                  ORE KERNEL (RUST HOST)                    │
@@ -60,10 +60,10 @@ Both host functions take `(method, url, headers, body, filename)` as pointer/len
 
 | Runtime | Exposed as | Source |
 |---|---|---|
-| Python | built-in module `_ore`: `fetch`, `fetch_async`, `rpc_call`, `rpc_spawn`, `rpc_close`, `rpc_parallel` (plus `ore_alloc` / `ore_free` exports) | `python/_ore_module.c` |
-| JavaScript | global `__ore__`: `fetch`, `fetchAsync`, `rpcCall`, `rpcSpawn`, `rpcClose`, `rpcParallel` (plus `ore_alloc` / `ore_free` exports) | `quickjs/quickjs-ore.c` |
+| Python | built-in module `_ore`: `fetch`, `fetch_async`, `rpc_call`, `rpc_spawn`, `rpc_close`, `rpc_parallel`, `stream_open`, `stream_write`, `stream_read`, `stream_close` (plus `ore_alloc` / `ore_free` exports) | `python/_ore_module.c` |
+| JavaScript | global `__ore__`: `fetch`, `fetchAsync`, `rpcCall`, `rpcSpawn`, `rpcClose`, `rpcParallel`, `streamOpen`, `streamWrite`, `streamRead`, `streamClose` (plus `ore_alloc` / `ore_free` exports) | `quickjs/quickjs-ore.c` |
 
-**ORE-RPC bridge status:** Both C bridges declare the four `env::ore_rpc_*` imports (`ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_close`, `ore_rpc_parallel`) and export `ore_alloc`/`ore_free` for kernel `memcpy`. On the host side (`ore-core/src/sandbox/shims.rs`), `ore_rpc_call` is registered today, while `ore_rpc_spawn`, `ore_rpc_close`, and `ore_rpc_parallel` host wrappers are pending in `shims.rs` (HTTP callers can use `POST /rpc/spawn` and `DELETE /rpc/res/:id`; see [ORE-RPC Internals](../docs/kernel-internals/ore-rpc.md)). Also note that `quickjs/quickjs-ore.c` references `js_extract_bytes` and `malloc`/`free`, which still need defining/including before recompiling `system-js.wasm` with RPC support. The Python and JS preambles (`bootstrap.py`, `commonjs.js`) only wrap HTTP and CommonJS, with no high-level RPC wrapper classes.
+**ORE-RPC & streaming bridge status:** Both C bridges declare the four `env::ore_rpc_*` imports (`ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_close`, `ore_rpc_parallel`), the four `env::ore_stream_*` imports (`ore_stream_open`, `ore_stream_write`, `ore_stream_read`, `ore_stream_close`), and export `ore_alloc`/`ore_free` for kernel `memcpy`. On the host side (`ore-core/src/sandbox/shims.rs`), all four `ore_rpc_*` syscalls are wired in `register_ore_rpc` (called by both `WasmSandbox::execute` and `boot_rpc_instance`), while `register_ore_stream` (`ore_stream_*`) is currently wired inside `boot_rpc_instance` (RPC / Actor / WebSocket executions; see [ORE-RPC Internals](../docs/kernel-internals/ore-rpc.md)). The Python and JS preambles (`bootstrap.py`, `commonjs.js`) only wrap HTTP and CommonJS, with no high-level RPC or stream wrapper classes.
 
 **Who uses it:** the bridge is the only way sandboxed scripts reach the network. The kernel's former file-based network portal (`/ore_tmp/.ore_network/`) has been removed.
 - **Python:** the kernel's preamble (`ore-server/shims/python/bootstrap.py`) sends `requests`, `httpx` and `urllib` through `_ore.fetch`, and `httpx.AsyncClient` through `_ore.fetch_async`.
@@ -72,7 +72,7 @@ Both host functions take `(method, url, headers, body, filename)` as pointer/len
 
 Python and TypeScript SDKs that wrap the bridge outside the sandbox (`ore-sdk`, `@ore/sdk`) are on the [ROADMAP](../ROADMAP.md).
 
-In JavaScript, arguments are passed as strings (UTF-8), so `__ore__` handles text and JSON bodies. Truly binary bodies would need `ArrayBuffer` support in `quickjs-ore.c`.
+In JavaScript, `__ore__.fetch` and `__ore__.fetchAsync` convert arguments as UTF-8 strings (`JS_ToCStringLen`), whereas `__ore__.rpcCall`, `__ore__.rpcParallel`, and `__ore__.streamWrite` use `js_extract_bytes` to accept `ArrayBuffer`, `TypedArray` (`Uint8Array`), or UTF-8 strings (and `__ore__.rpcCall`, `__ore__.rpcParallel`, `__ore__.streamRead` return `ArrayBuffer`).
 
 ---
 
@@ -181,7 +181,7 @@ print(_ore.fetch, _ore.fetch_async, zlib.compress(b"ore"))
 
 ## Modifying the linker bridge
 
-If you change the `ore::fetch`, `ore::fetch_async`, or `env::ore_rpc_*` signatures in `ore-core/src/sandbox/shims.rs`, you **must** update the matching declarations in both C files:
+If you change the `ore::fetch`, `ore::fetch_async`, `env::ore_rpc_*`, or `env::ore_stream_*` signatures in `ore-core/src/sandbox/shims.rs`, you **must** update the matching declarations in both C files:
 
 1. `guests/python/_ore_module.c`
 2. `guests/quickjs/quickjs-ore.c`

@@ -63,7 +63,7 @@ Handlers look up the caller's manifest in the `AppRegistry` (loaded from `manife
 | `allowed_agent_targets` for agent-to-agent messages | `/ipc/send` |
 | `allowed_semantic_pipes` for reading and writing shared memory | `/ipc/share`, `/ipc/search`, `/ipc/pipe/*` (branch and merge check **both** pipes) |
 | `can_execute_wasm`, `allowed_tools`, `allowed_language_runtimes`, `can_execute_shell` | `/execute` |
-| `can_execute_wasm`, `allowed_tools` (`is_tool_allowed`), `[rpc_limits]` | `/rpc`, `/rpc/spawn`, `ore_rpc_call` |
+| `can_execute_wasm`, `allowed_tools` (`is_tool_allowed`), `[rpc_limits]` | `/rpc`, `/rpc/spawn`, `websocket_stream_handler`, `ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_parallel` |
 | `allowed_models` (first concrete entry picks the model) | `/infer`, `/compact` |
 
 Manifests are read once at boot. Restart the kernel after editing them. A manifest that fails to parse or validate is skipped with a `[SECURITY ALERT]` log; the kernel still boots without that agent.
@@ -155,12 +155,11 @@ A `DashMap`-backed per-agent counter:
 
 **Source:** [`ore-core/src/rpc/rate_limiter.rs`](../ore-core/src/rpc/rate_limiter.rs)
 
-`POST /rpc` and `POST /rpc/spawn` enforce a per-agent token bucket (`[rpc_limits]`) before booting or allocating guest memory:
+HTTP endpoints (`POST /rpc`, `POST /rpc/spawn`, `websocket_stream_handler`) and guest syscalls (`ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_parallel`, `ore_stream_open`) enforce a per-agent token bucket (`[rpc_limits]`) before booting or allocating guest memory:
 
 - **Call rate:** `max_rpc_calls_per_second` (default `1,000` calls/s).
-- **Bandwidth:** `max_rpc_bandwidth_mb_per_second` (default `500` MiB/s), checked against request payload bytes.
-- Exceeding either bucket returns HTTP `429 Too Many Requests` (`ERR_RPC_RATE_LIMITED = -7`).
-- *Note:* In-guest `ore_rpc_call` syscalls in `ore-core/src/sandbox/shims.rs` do not yet invoke `RpcRateLimiter`; rate limiting currently gates the HTTP gateway routes.
+- **Bandwidth:** `max_rpc_bandwidth_mb_per_second` (default `500` MiB/s), checked against request payload bytes (each item in `ore_rpc_parallel` is charged individually).
+- Exceeding either bucket returns HTTP `429 Too Many Requests`, `-7` (`ERR_RPC_RATE_LIMITED`) from `ore_stream_open`, or `0` (`NULL`) from `ore_rpc_call`/`ore_rpc_spawn`/`ore_rpc_parallel`.
 
 ---
 
@@ -198,7 +197,7 @@ Tools and agent-generated scripts run inside `wasmtime`:
 #### `ore-ld` plugins vs. `ore-rpc` sandboxes
 
 - **`ore-ld` plugins (`.wasi.so`):** linked into a host tool's linear memory. They're isolated from the kernel and the host OS, but **not from the host tool**: a plugin can read and write all of the host's memory. Only load plugins you trust as much as the host. See [Polyglot Memory Fusion](./kernel-internals/polyglot-memory-fusion.md).
-- **`ore-rpc` tools & Stateful Actors (`.wasm`):** run in **separate Wasmtime `Store`s** (shared-nothing). The kernel moves input/output bytes with bounds-checked `RpcMemcpy`, rejects `/`, `\`, and `..` in tool names, checks `allowed_tools`, and refills the actor's fuel limit (`max_cpu_instructions`) on every call. Remote `ore://` and `http(s)://` RPC calls go through the Layer 7 `check_egress` firewall and `inject_headers` credential injector using the calling agent's manifest. See [ORE-RPC & Stateful Actors](./kernel-internals/ore-rpc.md).
+- **`ore-rpc` tools, Stateful Actors & Streams (`.wasm`):** run in **separate Wasmtime `Store`s** (shared-nothing). The kernel moves input/output bytes with bounds-checked `RpcMemcpy`, checks `allowed_tools` and rejects `/`, `\`, and `..` in `route_call` and `spawn_actor`, and refills the actor's fuel limit (`max_cpu_instructions`) on every call. Full-duplex `ore_stream_*` channels are bounded to 16 chunks of at most 1 MiB (`MAX_STREAM_CHUNK_BYTES`) to prevent memory exhaustion (note: `ore_stream_open` currently enforces `check_rate_limit` without yet running `is_tool_allowed` / path-traversal checks on `target`). Remote `ore://` and `http(s)://` RPC calls go through the Layer 7 `check_egress` firewall and `inject_headers` credential injector using the calling agent's manifest. See [ORE-RPC & Stateful Actors](./kernel-internals/ore-rpc.md).
 
 ---
 

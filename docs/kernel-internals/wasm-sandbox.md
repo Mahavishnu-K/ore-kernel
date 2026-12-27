@@ -46,7 +46,8 @@ POST /execute
 │ · AOT Zero-RAM Caching (.cwasm mmap)         │
 │ · CPU Fuel Limits (max_cpu_instructions)     │
 │ · Egress Proxy (ore::fetch host syscalls)    │
-│ · ORE-RPC Bridge (ore_rpc_call + RpcMemcpy)  │
+│ · ORE-RPC Bridge (ore_rpc_* + RpcMemcpy)     │
+│ · Streaming Bridge (ore_stream_* in RPC mode)│
 │ · Crypto Portal (Host Hardware Pipes)        │
 └──────────────────────────────────────────────┘
 ```
@@ -65,8 +66,8 @@ For cross-sandbox calls and persistent Stateful Actors (`boot_rpc_instance`, `ex
 - Manifest check: Language in `allowed_language_runtimes` (or `"*"`).
 - Automatically provisions interpreters from `runtimes/` (`system-py.wasm`, `system-js.wasm`).
 - **Pre-compiled Guest Runtimes with Native C Bridges**:
-  - **Python (`system-py.wasm`)**: CPython 3.12.3 built with `wasi-sdk 22`, cross-compiled zlib 1.3.1, and stdlib packed via `wasi-vfs` with PEP 552 unchecked-hash `.pyc` files to prevent stdlib re-compilation and preserve CPU fuel (~700M instructions vs 5B fuel limit). Embeds native C extension `_ore_module.c` exposing `_ore.fetch()` and `_ore.fetch_async()`.
-  - **JavaScript (`system-js.wasm`)**: QuickJS-NG v0.18.0 built with Zig 0.17 with Node.js polyfills mounted to `/modules`. Embeds native C bridge `quickjs-ore.c` / `quickjs-ore.h` injecting `globalThis.__ore__`.
+  - **Python (`system-py.wasm`)**: CPython 3.12.3 built with `wasi-sdk 22`, cross-compiled zlib 1.3.1, and stdlib packed via `wasi-vfs` with PEP 552 unchecked-hash `.pyc` files to prevent stdlib re-compilation and preserve CPU fuel (~700M instructions vs 5B fuel limit). Embeds native C extension `_ore_module.c` exposing `_ore.fetch()`, `_ore.fetch_async()`, `_ore.rpc_*()`, and `_ore.stream_*()`.
+  - **JavaScript (`system-js.wasm`)**: QuickJS-NG v0.18.0 built with Zig 0.17 with Node.js polyfills mounted to `/modules`. Embeds native C bridge `quickjs-ore.c` / `quickjs-ore.h` injecting `globalThis.__ore__` (`fetch`, `fetchAsync`, `rpc*`, `stream*`).
 - **Dynamic Dependency Management & JIT Caching**:
   - **Python**: Detects `requirements.txt` or explicit dependencies, stages modules, mounts them dynamically to VFS, and sets `PYTHONPATH=/packages:/app:/workspace/{hash}` with `PYTHONUNBUFFERED=1`.
   - **Pure TypeScript Fast-Path**: Pure TypeScript scripts (`lang == "ts"` or `"typescript"` with no npm packages) use a dedicated staging directory (`cache/npm/_transpile_ts/`) directly bundled with `esbuild`, bypassing npm entirely.
@@ -93,7 +94,7 @@ ore-core/src/sandbox/
 ├── state.rs             # OreSandboxState + RAII guards (TempDirGuard, ThreadJoinGuard)
 ├── cache.rs             # Ahead-Of-Time (.cwasm) compiler, timestamp validator & mmap loader
 ├── vfs.rs               # WASI VFS configuration, UNC sanitization & capability mounts
-├── shims.rs             # Host syscalls (ore::fetch, ore::fetch_async, env::ore_rpc_call) & OS table
+├── shims.rs             # Host syscalls (ore::fetch/fetch_async, env::ore_rpc_*, env::ore_stream_*) & OS table
 │                        # (the ore-ld linker in ore-core/src/linker/ is registered here too)
 ├── portals/             # Concurrent VFS background daemon
 │   ├── mod.rs           # Portal coordinator (start_all)

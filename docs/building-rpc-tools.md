@@ -15,7 +15,7 @@
 | **Data transfer** | Raw pointers (zero-copy in place) | Kernel-mediated `memcpy` (`ore_alloc` / `ore_free`), or `STDIN`/`STDOUT` fallback |
 | **Persistence** | Lives inside one host run | **Stateful Actors** (`ore://local/res/<uuid>`) stay warm in RAM across HTTP/RPC calls |
 | **Supported languages** | Rust, C, C++, Zig | **Any tool language** (exports `ore_alloc` for binary RPC; falls back to `STDIN`/`STDOUT` otherwise) |
-| **Access paths** | In-guest `ore_dlopen` / `ore_dlsym` | HTTP (`POST /rpc`, `POST /rpc/spawn`, `DELETE /rpc/res/:id`) and in-guest `ore_rpc_call` |
+| **Access paths** | In-guest `ore_dlopen` / `ore_dlsym` | HTTP (`POST /rpc`, `POST /rpc/spawn`, `DELETE /rpc/res/:id`), WebSocket (`websocket_stream_handler`), and in-guest `ore_rpc_*` / `ore_stream_*` |
 
 Use **`ore-ld`** when a trusted plugin mutates huge host buffers in place. Use **`ore-rpc`** when tools must stay isolated, expose multiple routes, hold state in RAM as an Actor, or be called over HTTP.
 
@@ -91,10 +91,10 @@ ore_rpc_export_raw! {
 fn main() {}
 ```
 
-### 3. Calling Other Tools from Rust
+### 3. Calling Other Tools, Actors & Parallel Batches from Rust
 
 ```rust
-use ore_sys::rpc;
+use ore_sys::rpc::{self, Actor};
 
 // Raw bytes
 let bytes = rpc::call_raw("echo_tool", "echo", b"hello")?;
@@ -104,9 +104,56 @@ let resp: AddResp = rpc::call_json("math_tool", "add", &AddReq { a: 2, b: 3 })?;
 
 // Bincode (Rust-to-Rust; `call_rpc` is an alias for `call_bincode`)
 let out: MyResp = rpc::call_bincode("rust_worker", "process", &my_req)?;
+
+// Multi-core parallel fan-out across host CPU cores
+let batch = vec![AddReq { a: 1, b: 2 }, AddReq { a: 3, b: 4 }];
+let sums: Vec<AddResp> = rpc::call_parallel_json("math_tool", "add", &batch)?;
+
+// Stateful Actor (persists in RAM; Drop calls `ore_rpc_close` automatically)
+let actor = Actor::spawn("counter_actor")?;
+let r1: Vec<u8> = actor.call_raw("increment", b"1")?;
+actor.close()?;
 ```
 
-> **Note on host syscalls:** Inside a sandbox, `ore-core/src/sandbox/shims.rs` currently binds `ore_rpc_call`. `ore_rpc_spawn`, `ore_rpc_close`, and `ore_rpc_parallel` (`Actor::spawn`, `Actor::close`, `call_parallel_raw`, `call_parallel_json`) are implemented in `ore-sys::rpc` and `RpcManager`, while HTTP callers can spawn and close Stateful Actors directly via `POST /rpc/spawn` and `DELETE /rpc/res/:id`.
+All four host syscalls (`ore_rpc_call`, `ore_rpc_spawn`, `ore_rpc_close`, `ore_rpc_parallel`) are registered in `ore-core/src/sandbox/shims.rs` and enforce `[rpc_limits]` rate limiting.
+
+### 4. Full-Duplex Streaming (`Stream` & `ore_stream_export!`)
+
+For continuous bidirectional byte streams (e.g., audio/video chunks, token pipes, or WebSocket-backed services) with automatic 1 MiB chunking and 16-slot backpressure:
+
+```rust
+// Target cartridge (callee): exports `ore_stream_handler(stream_id: u32)`
+use ore_sys::ore_stream_export;
+use ore_sys::rpc::Stream;
+pub use ore_sys::rpc::{ore_alloc, ore_free};
+
+ore_stream_export! {
+    fn echo_stream(stream: Stream) {
+        loop {
+            let chunk = stream.read();
+            if chunk.is_empty() {
+                break; // EOF
+            }
+            let _ = stream.write(&chunk);
+        }
+        stream.close();
+    }
+}
+```
+
+```rust
+// Caller cartridge: opens a paired stream to `echo_stream_tool`
+use ore_sys::rpc::Stream;
+
+let s = Stream::open("echo_stream_tool")?;
+s.write(b"chunk-1")?;
+let reply = s.read();
+s.close();
+```
+
+In guest Python (`_ore`) and JavaScript (`__ore__`), the matching C bridge methods are `_ore.stream_open/stream_write/stream_read/stream_close` and `__ore__.streamOpen/streamWrite/streamRead/streamClose`.
+
+> **Note:** `ore-core/src/sandbox/mod.rs` currently registers `register_ore_stream` inside `boot_rpc_instance` (used by `execute_rpc`, `spawn_actor`, and `websocket_stream_handler`), and not yet inside `WasmSandbox::execute` (`/execute`).
 
 ---
 

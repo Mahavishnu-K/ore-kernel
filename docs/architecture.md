@@ -58,6 +58,7 @@ Applications never talk to the GPU or host operating system directly. They talk 
 ║   │  ORE-RPC & Stateful Actors (rpc/)            │   ║
 ║   │  · Shared-nothing cross-sandbox memcpy       │   ║
 ║   │  · Stateful Actors (ore:// URIs, 1024 mpsc)  │   ║
+║   │  · Full-duplex streams (StreamManager, 1 MiB)│   ║
 ║   │  · Token-bucket rate limiter ([rpc_limits])  │   ║
 ║   │  · Parallel multi-core fan-out & Idle GC     │   ║
 ║   └──────────────────────────────────────────────┘   ║
@@ -268,7 +269,7 @@ ore-system/
 │   │   ├── state.rs         Master sandbox state & RAII Drop guards (TempDirGuard, ThreadJoinGuard)
 │   │   ├── cache.rs         AOT (.cwasm) compiler, metadata timestamp validator & mmap loader
 │   │   ├── vfs.rs           WASI capability directory mounting & UNC path sanitization
-│   │   ├── shims.rs         Host syscalls (ore::fetch, ore::fetch_async, ore_rpc_call) & OS table
+│   │   ├── shims.rs         Host syscalls (ore::fetch/fetch_async, ore_rpc_*, ore_stream_*) & OS table
 │   │   ├── portals/         Concurrent VFS IPC daemon (crypto.rs)
 │   │   └── net/             Layer 7 Egress Network Engine (fetch.rs, secrets.rs)
 │   ├── crypto.rs            VFS-mapped hardware cryptographic subsystem
@@ -279,9 +280,10 @@ ore-system/
 │   │   └── syscalls.rs      ore_dlopen / ore_dlsym / ore_dlclose / ore_dlerror
 │   ├── rpc/                 ORE-RPC & Stateful Actors
 │   │   ├── mod.rs           Subsystem exports
-│   │   ├── manager.rs       RpcManager (actor mailboxes, route_call, execute_parallel)
+│   │   ├── manager.rs       RpcManager (actor mailboxes, streams, route_call, execute_parallel)
 │   │   ├── lease.rs         CapabilityUri, ActorLease, Idle-TTL GC & Touch-on-Call
 │   │   ├── memcpy.rs        RpcMemcpy (guest read/write, route envelope & batch framing)
+│   │   ├── stream.rs        StreamManager (backpressured full-duplex 1 MiB chunked channels)
 │   │   └── rate_limiter.rs  Token-bucket RPC call & bandwidth rate limiter
 │   └── inference/           Inference Engine Implementations
 │       ├── external/        External inference drivers
@@ -318,7 +320,7 @@ ore-system/
 │       ├── system.rs        Health, ps, ls, agents, manifests, pull, load, expel
 │       ├── inference.rs     infer (POST /infer, stateful agents), run_user_inference (/run, streamed), Auto-RAG
 │       ├── ipc.rs           Share/search, pipe branch/diff/merge, RAPTOR build, agent messaging
-│       └── rpc.rs           POST /rpc, POST /rpc/spawn, DELETE /rpc/res/:id
+│       └── rpc.rs           POST /rpc, POST /rpc/spawn, DELETE /rpc/res/:id, WebSocket stream handler
 ├── ore-cli/                 Interactive CLI tool (clap + dialoguer)
 │   ├── main.rs              Command dispatch + package downloads
 │   ├── cli.rs               Clap argument definitions
@@ -329,7 +331,7 @@ ore-system/
 ├── ore-sys/                 Rust SDK for ore-ld and ore-rpc
 │   ├── host.rs              `Plugin` (load, get_func, close, last_error, Drop) + `ore_bind!` (feature "host")
 │   ├── plugin.rs            `ore_export!` + no_std panic handler (feature "plugin")
-│   └── rpc.rs               `ore_alloc`/`ore_free`, `Actor`, `call_*`, `ore_rpc_export*`, `ore_rpc_router!`
+│   └── rpc.rs               `ore_alloc`/`ore_free`, `Actor`, `Stream`, `call_*`, `ore_rpc_*!`, `ore_stream_export!`
 ├── guests/                  Guest WebAssembly runtimes source and build pipelines
 │   ├── python/              CPython 3.12.3 WASI + _ore_module.c + Dockerfile.build + build.sh
 │   ├── quickjs/             QuickJS-NG v0.18.0 WASI + quickjs-ore.c/.h + build.sh
@@ -354,7 +356,7 @@ ore-system/
 
 | Crate | Purpose |
 |---|---|
-| `axum` | HTTP server and auth middleware |
+| `axum` + `futures-util` | HTTP server, WebSocket upgrades (`ws`), and auth middleware |
 | `tokio` + `tokio-stream` | Async runtime, semaphore scheduling, response streaming |
 | `candle-core` + `candle-transformers` + `candle-nn` | Native GGUF inference and safetensors embedders |
 | `wasmtime` + `wasmtime-wasi` | WebAssembly sandbox, fuel metering, WASI file system |

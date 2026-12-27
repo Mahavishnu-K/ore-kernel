@@ -650,6 +650,17 @@ curl -X DELETE \
 
 **Response:** `200 OK` `SUCCESS: Stateful Actor '<id>' closed and RAM reclaimed.`, or `404` if not found or already closed.
 
+---
+
+### `GET /rpc/ws/:tool_name` (WebSocket Stream Handler)
+
+Full-duplex WebSocket streaming handler (`websocket_stream_handler` in `ore-server/src/handlers/rpc.rs`) that boots `<tool_name>.wasm` via `boot_rpc_instance`, invokes its exported `ore_stream_handler(stream_id: u32)`, and bridges WebSocket Binary/Text messages to `StreamManager` (`STREAM_BUFFER_CAPACITY = 16`, backpressured).
+
+> [!NOTE]
+> `websocket_stream_handler` is implemented in `ore-server/src/handlers/rpc.rs` (with Axum's `ws` feature and `futures-util`), and still needs `.route("/rpc/ws/:tool_name", get(handlers::rpc::websocket_stream_handler))` mounted in `ore-server/src/main.rs` before HTTP clients can connect.
+
+**Headers:** `X-App-ID` (required). Enforces `can_execute_wasm`, `allowed_tools`, and `[rpc_limits]` rate limiting (`400`, `401`, `403`, `429`) before upgrading to WebSocket.
+
 > **Python Client:** [`examples/ore_client.py`](../examples/ore_client.py) exposes `ore.rpc(app_id, tool_or_uri, func_name, payload)`, `ore.rpc_spawn(app_id, tool_name)`, and `ore.rpc_close(uri_or_id)`.
 
 ---

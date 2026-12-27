@@ -1,8 +1,8 @@
 # ORE-RPC & Stateful Actors (`ore-rpc`)
 
-> Shared-nothing cross-sandbox RPC via kernel-mediated `memcpy`, stateful Wasmtime actors with bounded mailboxes, token-bucket rate limiting, and parallel multi-core fan-out.
+> Shared-nothing cross-sandbox RPC via kernel-mediated `memcpy`, stateful Wasmtime actors with bounded mailboxes, full-duplex backpressured streaming (`StreamManager`), token-bucket rate limiting, and parallel multi-core fan-out.
 
-**Source:** [`ore-core/src/rpc/`](../../ore-core/src/rpc/) · Sandbox host: [`ore-core/src/sandbox/mod.rs`](../../ore-core/src/sandbox/mod.rs), [`shims.rs`](../../ore-core/src/sandbox/shims.rs) · HTTP Gateway: [`ore-server/src/handlers/rpc.rs`](../../ore-server/src/handlers/rpc.rs)
+**Source:** [`ore-core/src/rpc/`](../../ore-core/src/rpc/) · Sandbox host: [`ore-core/src/sandbox/mod.rs`](../../ore-core/src/sandbox/mod.rs), [`shims.rs`](../../ore-core/src/sandbox/shims.rs) · HTTP/WS Gateway: [`ore-server/src/handlers/rpc.rs`](../../ore-server/src/handlers/rpc.rs)
 
 ---
 
@@ -20,6 +20,7 @@ Ore gives WebAssembly tools two ways to compose:
 3. **Multi-route dispatch** (`ore_rpc_handler`) using a 2-byte length-prefixed route envelope so one cartridge can expose many endpoints.
 4. **Multi-core parallel fan-out** (`RpcManager::execute_parallel`) bounded by `[rpc_limits].max_concurrent_processes`.
 5. **Distributed `ore://` / `http(s)://` routing** over `POST /rpc`, checked against the caller's `[network]` egress rules and `inject_headers` secrets.
+6. **Full-duplex backpressured streaming** (`StreamManager` + `ore_stream_*` host syscalls + Axum WebSocket gateway handler), slicing payloads into 1 MiB chunks over bounded 16-item Tokio channels.
 
 ---
 
@@ -27,11 +28,12 @@ Ore gives WebAssembly tools two ways to compose:
 
 | File | Role |
 |---|---|
-| [`mod.rs`](../../ore-core/src/rpc/mod.rs) | Re-exports `RpcManager`, `RpcMemcpy`, `LeaseManager`, `CapabilityUri`, `ResourceLease`, `RpcRateLimiter`, `RpcRateLimitError`, `ERR_RPC_RATE_LIMITED` |
-| [`manager.rs`](../../ore-core/src/rpc/manager.rs) | `RpcManager`: actor mailboxes, `route_call`, `execute_parallel`, remote HTTP node calls, process tracking |
+| [`mod.rs`](../../ore-core/src/rpc/mod.rs) | Re-exports `RpcManager`, `RpcMemcpy`, `LeaseManager`, `CapabilityUri`, `ResourceLease`, `RpcRateLimiter`, `RpcRateLimitError`, `ERR_RPC_RATE_LIMITED`, `StreamManager` |
+| [`manager.rs`](../../ore-core/src/rpc/manager.rs) | `RpcManager`: actor mailboxes, `streams`, `route_call`, `execute_parallel`, remote HTTP node calls, process tracking |
 | [`lease.rs`](../../ore-core/src/rpc/lease.rs) | `CapabilityUri` parser/formatter, `ActorLease` (`ResourceLease`), `LeaseManager` (Touch-on-Call, RAII drop, Idle-TTL sweeper) |
 | [`memcpy.rs`](../../ore-core/src/rpc/memcpy.rs) | `RpcMemcpy`: bounds-checked guest memory read/write, route envelope framing, batch packing/unpacking |
 | [`rate_limiter.rs`](../../ore-core/src/rpc/rate_limiter.rs) | `RpcRateLimiter`: per-agent token bucket for calls/sec and bandwidth MB/sec |
+| [`stream.rs`](../../ore-core/src/rpc/stream.rs) | `StreamManager`, `StreamEndpoint`: paired bidirectional `mpsc` channels (`STREAM_BUFFER_CAPACITY = 16`, `MAX_STREAM_CHUNK_BYTES = 1 MiB`) |
 
 ---
 
@@ -67,6 +69,7 @@ pub const ACTOR_MAILBOX_CAPACITY: usize = 1024;
 pub struct RpcManager {
     pub leases: LeaseManager,
     pub rate_limiter: RpcRateLimiter,
+    pub streams: crate::rpc::stream::StreamManager,
     actors: DashMap<String, ActorHandle>,
     active_processes: Arc<Mutex<HashMap<u32, String>>>,
 }
@@ -174,16 +177,30 @@ Remote calls go through `crate::sandbox::net::fetch::check_egress("POST", ...)` 
 - `max_rpc_calls_per_second` (default `1000`)
 - `max_rpc_bandwidth_mb_per_second` (default `500` MiB/s)
 
-Exceeding either limit returns `RpcRateLimitError::CallsExceeded` or `RpcRateLimitError::BandwidthExceeded` (error code `ERR_RPC_RATE_LIMITED = -7`; HTTP `429 Too Many Requests` on `/rpc` and `/rpc/spawn`).
+Exceeding either limit returns `RpcRateLimitError::CallsExceeded` or `RpcRateLimitError::BandwidthExceeded` (error code `ERR_RPC_RATE_LIMITED = -7`; HTTP `429 Too Many Requests` on `/rpc`, `/rpc/spawn`, and WebSocket upgrades; `0` / `-7` on guest syscalls).
+
+### 7. Full-Duplex Backpressured Streaming (`StreamManager`)
+
+`StreamManager` (`ore-core/src/rpc/stream.rs`) pairs two bounded Tokio `mpsc` channels (`STREAM_BUFFER_CAPACITY = 16`) into bidirectional `StreamEndpoint` handles (`(id_a, id_b)`):
+
+- **Host syscalls (`shims::register_ore_stream`, wired in `boot_rpc_instance`):**
+  - `ore_stream_open(target_ptr, target_len) -> i32`: checks `[rpc_limits]` rate limit (`-7` if exceeded), creates a `(id_a, id_b)` stream pair, spawns a thread that boots `~/.ore/tools/<target>.wasm` via `boot_rpc_instance` and invokes `ore_stream_handler(id_b: u32)`, auto-closing `id_b` when it returns. Returns `id_a` to the caller (`-1` on memory read failure).
+  - `ore_stream_write(stream_id, data_ptr, data_len) -> i32`: slices payloads into `MAX_STREAM_CHUNK_BYTES` (1 MiB) chunks and calls `blocking_send`, naturally suspending the calling Wasmtime thread when the 16-slot channel is full (backpressure).
+  - `ore_stream_read(stream_id) -> u64`: blocks on `blocking_recv`, returning `0` on EOF/close or copying the chunk into caller memory via `ore_alloc` (`(ptr << 32) | len`).
+  - `ore_stream_close(stream_id) -> i32`: removes the endpoint from `StreamManager` (`0`), closing the channel and signaling EOF to the peer.
+- **WebSocket Gateway (`websocket_stream_handler` in `ore-server/src/handlers/rpc.rs`):** Upgrades an Axum WebSocket (`features = ["ws"]` + `futures-util`), validates `X-App-ID`, `can_execute_wasm`, `allowed_tools`, and `check_rate_limit`, spawns `boot_rpc_instance` invoking `ore_stream_handler(id_sandbox)`, and bridges WebSocket Binary/Text messages to `StreamManager::write`/`read` over `id_external`.
 
 ---
 
 ## Design Decisions & Current Limits
 
 - **Shared-nothing by default:** Unlike `ore-ld`, where a buggy plugin can corrupt its host's linear memory, `ore-rpc` copies bytes across separate `Store`s so crashes or OOB accesses stay contained inside the target sandbox.
-- **`--export-dynamic` by default in `ore mktool`:** `ore mktool` passes `--export-dynamic` (Rust/C/C++) or `-rdynamic --import-symbols` (Zig) for standard `.wasm` tools too, ensuring `ore_alloc`, `ore_free`, and `ore_rpc_handler` remain exported instead of being stripped by the linker.
-- **Host syscall wiring status:** `ore-core/src/sandbox/shims.rs` (`register_ore_rpc`) currently registers **`env::ore_rpc_call`** for guest-to-guest calls. While guest SDKs (`ore-sys`, `ore.h`, `ore.zig`, `guests/python/_ore_module.c`, `guests/quickjs/quickjs-ore.c`) also declare `ore_rpc_spawn`, `ore_rpc_close`, and `ore_rpc_parallel`, those three host imports are not yet wrapped in `shims::register_ore_rpc` (Wasmtime's `define_unknown_imports_as_traps` stubs them as traps if called inside a guest; use the HTTP endpoints `POST /rpc/spawn` and `DELETE /rpc/res/:id` for actor lifecycle from agents).
-- **Syscall rate limit & routing path:** `RpcManager::check_rate_limit` and `RpcManager::route_call` are active on the HTTP gateway (`POST /rpc`, `POST /rpc/spawn`). The in-guest `ore_rpc_call` host function in `shims.rs` currently checks `allowed_tools` and calls `execute_rpc` directly rather than delegating to `RpcManager::check_rate_limit` and `route_call`.
+- **`--export-dynamic` by default in `ore mktool`:** `ore mktool` passes `--export-dynamic` (Rust/C/C++) or `-rdynamic --import-symbols` (Zig) for standard `.wasm` tools too, ensuring `ore_alloc`, `ore_free`, `ore_rpc_handler`, and `ore_stream_handler` remain exported instead of being stripped by the linker.
+- **All four `ore-rpc` syscalls are wired on the host:** `shims::register_ore_rpc` wraps `env::ore_rpc_call`, `env::ore_rpc_spawn`, `env::ore_rpc_close`, and `env::ore_rpc_parallel`, enforcing `RpcManager::check_rate_limit` and delegating through `RpcManager::route_call`, `spawn_actor`, `close_actor`, and `execute_parallel` (returning `0` or `-1` on failure).
+- **Streaming wiring status:**
+  - `shims::register_ore_stream` is currently called inside `WasmSandbox::boot_rpc_instance` (`ore-core/src/sandbox/mod.rs`), not yet inside `WasmSandbox::execute` (so scripts/tools invoked via `POST /execute` trap if they call `ore_stream_*`).
+  - `ore_stream_open` enforces `check_rate_limit` (`-7`), and does not yet run `is_tool_allowed` / path-traversal checks on `target` (unlike `route_call` / `spawn_actor`).
+  - `websocket_stream_handler` is implemented in `ore-server/src/handlers/rpc.rs` (documented as `GET /rpc/ws/:tool_name`), and still needs `.route("/rpc/ws/:tool_name", get(handlers::rpc::websocket_stream_handler))` mounted in `ore-server/src/main.rs`.
 - **Remote node authentication:** `call_remote_node` sets `X-App-ID`, `X-Func-Name`, and `X-Tool-Name` / `X-Resource-URI`, plus any rule-bound `inject_headers`, and expects the remote node's auth header (if any) to be supplied via `inject_headers`.
 
 ---

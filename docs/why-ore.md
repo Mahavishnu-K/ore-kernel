@@ -79,6 +79,7 @@ Details: [Polyglot Memory Fusion](./kernel-internals/polyglot-memory-fusion.md) 
 - **Progressive fallback:** If a `.wasm` tool doesn't export `ore_alloc` (for example an existing Go or Python cartridge), `ore-rpc` falls back to WASI `STDIN`/`STDOUT` automatically.
 - **Stateful Actors (`ore://` URIs):** `POST /rpc/spawn` keeps a live `LiveRpcInstance` in RAM behind a bounded 1,024-message mailbox, refilling its fuel tank on each call and reclaiming idle actors after `actor_idle_ttl_secs`.
 - **Rate-limited and multi-core:** `[rpc_limits]` enforces per-agent calls/sec and bandwidth MB/sec token buckets, and `execute_parallel` scales worker threads to the host's CPU count.
+- **Full-duplex backpressured streams:** `StreamManager` (`ore_stream_*`) pairs bounded 16-slot Tokio `mpsc` channels (chunked at 1 MiB) for bidirectional streaming between sandboxes or WebSocket clients.
 
 Details: [ORE-RPC & Stateful Actors](./kernel-internals/ore-rpc.md) · [Building ORE-RPC Tools](./building-rpc-tools.md).
 
