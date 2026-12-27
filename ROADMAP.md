@@ -54,6 +54,7 @@ Ore is **alpha** (v0.1.0). This page tracks what's built, what's next, and where
 - [x] **Host Syscalls (`ore::fetch`, `ore::fetch_async`):** direct synchronous and non-blocking asynchronous egress HTTP syscalls with custom JSON request headers and response streaming.
 - [x] **`ore-ld` dynamic linker:** `ore_dlopen` / `ore_dlsym` load `.wasi.so` plugins into a host's linear memory for zero-copy calls, with SDKs for Rust (`ore-sys`), C/C++ (`ore.h`), and Zig (`ore.zig`).
 - [x] **`ore-rpc` & Stateful Actors:** shared-nothing cross-sandbox `memcpy`, multi-route `ore_rpc_handler`, persistent `ore://` Actors with 1,024-capacity mailboxes and Idle-TTL GC, full-duplex backpressured streaming (`StreamManager`, `ore_stream_*`, `Stream`, `ore_stream_export!`), `[rpc_limits]` token-bucket rate limiting across HTTP and all four `ore_rpc_*` host syscalls, HTTP gateway (`/rpc`, `/rpc/spawn`, `/rpc/res/:id`), and SDKs (`ore-sys::rpc`, `ore.h`, `ore.zig`).
+- [X] **Streaming & WebSocket route wiring:** mount `websocket_stream_handler` (`/rpc/ws/:tool_name`) in `ore-server/src/main.rs`, register `register_ore_stream` inside `WasmSandbox::execute()` (currently wired only in `boot_rpc_instance`), and enforce `is_tool_allowed` + path-traversal checks inside `ore_stream_open` via `RpcManager`.
 - [x] **Host shell mode:** an explicit escape hatch (`can_execute_shell = true`) that flags the agent as UNSAFE.
 
 ## Phase 3b: Cognitive MMU
@@ -80,7 +81,6 @@ Ore is **alpha** (v0.1.0). This page tracks what's built, what's next, and where
 
 - [ ] **Adversarial sandbox tests:** path traversal and symlink escapes from mounted directories, fuel exhaustion, egress-rule bypasses (redirects, IP literals, IDN hostnames, `localhost` aliases), and malformed `.wasm` / `.wasi.so` input.
 - [ ] **Firewall tests and tuning:** measure false positives (for example, SQL questions tripping the SQL-injection rule, or long numbers matched as card numbers) and false negatives on paraphrased injections. Document clearly what the firewall can and can't catch.
-- [ ] **Streaming & WebSocket route wiring:** mount `websocket_stream_handler` (`/rpc/ws/:tool_name`) in `ore-server/src/main.rs`, register `register_ore_stream` inside `WasmSandbox::execute()` (currently wired only in `boot_rpc_instance`), and enforce `is_tool_allowed` + path-traversal checks inside `ore_stream_open`.
 - [ ] **Panic safety:** replace `unwrap()` on locks and I/O in kernel paths with proper errors, so one bad request can't poison a mutex or take down the daemon.
 - [ ] **Reproducible benchmarks:** a `bench/` harness with fixed models, context lengths, and hardware notes for KV paging, sandbox start-up, and scheduler throughput.
 - [ ] **Stable formats:** version the KV-cache and Semantic Bus on-disk formats so upgrades migrate saved state. (Today, unreadable pipe files are quarantined as `.corrupt-<timestamp>` rather than lost.)

@@ -162,6 +162,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/rpc/res/:id",
             axum::routing::delete(handlers::rpc::drop_actor_handler),
         )
+        .route(
+            "/rpc/ws/:tool_name",
+            get(handlers::rpc::websocket_stream_handler),
+        )
         .layer(axum_middleware::from_fn_with_state(
             shared_state.clone(),
             auth_middleware,

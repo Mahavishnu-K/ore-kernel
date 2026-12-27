@@ -311,30 +311,16 @@ pub fn register_ore_stream(linker: &mut Linker<OreSandboxState>) -> Result<()> {
                 return -7;
             }
 
-            let (id_a, id_b) = engine.rpc_manager.streams.create_pair();
-            let target_tool = target.trim().trim_end_matches(".wasm").to_string();
-
-            // Spawn Sandbox B in the background and pass it `id_b`
-            std::thread::spawn(move || {
-                let mut child_params = (*params).clone();
-                child_params.tool_name = target_tool.clone();
-                child_params.wasm_path =
-                    ore_common::paths::get_tools_dir().join(format!("{}.wasm", target_tool));
-                child_params.wasm_binary =
-                    std::fs::read(&child_params.wasm_path).unwrap_or_default();
-
-                if let Ok(mut live) = engine.boot_rpc_instance(&child_params)
-                    && let Ok(handler) = live
-                        .instance
-                        .get_typed_func::<u32, ()>(&mut live.store, "ore_stream_handler")
-                {
-                    let _ = handler.call(&mut live.store, id_b);
+            match engine
+                .rpc_manager
+                .open_stream(engine.clone(), &params, &target)
+            {
+                Ok(stream_id) => stream_id as i32,
+                Err(e) => {
+                    crate::kprintln!("-> [ORE-STREAM ERROR] {}", e);
+                    -1
                 }
-                // Auto-close stream B when handler finishes
-                engine.rpc_manager.streams.close(id_b);
-            });
-
-            id_a as i32
+            }
         },
     )?;
 

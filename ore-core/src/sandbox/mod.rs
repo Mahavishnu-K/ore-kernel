@@ -69,6 +69,7 @@ impl WasmSandbox {
         // Register Syscalls (Fetch, Async Fetch, and RPC)
         shims::register_ore_fetch(&mut linker, &host_tmp_dir, &params)?;
         shims::register_ore_rpc(&mut linker)?;
+        shims::register_ore_stream(&mut linker)?;
 
         // Build WASI Context (Pipes, Mounts, Envs)
         let (wasi_ctx, stdout_buf, stderr_buf) = vfs::build_wasi_context(&host_tmp_dir, &params)?;

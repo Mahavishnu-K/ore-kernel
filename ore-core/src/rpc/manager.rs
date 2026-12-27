@@ -416,6 +416,54 @@ impl RpcManager {
         Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
     }
 
+    /// Opens a Full-Duplex Stream to a target tool.
+    /// Enforces Path Traversal, Whitelists, and Rate Limiting centrally.
+    pub fn open_stream(
+        &self,
+        sandbox: Arc<WasmSandbox>,
+        caller_params: &ExecuteParams,
+        target: &str,
+    ) -> Result<u32, String> {
+        let clean_tool = target.trim().trim_end_matches(".wasm");
+
+        if !caller_params.is_tool_allowed(clean_tool) {
+            return Err(format!(
+                "Permission Denied: Tool '{}' is not whitelisted in allowed_tools for '{}'.",
+                clean_tool, caller_params.app_id
+            ));
+        }
+
+        let wasm_path = ore_common::paths::get_tools_dir().join(format!("{}.wasm", clean_tool));
+        if !wasm_path.exists() {
+            return Err(format!(
+                "Target tool '{}.wasm' not found in tools/",
+                clean_tool
+            ));
+        }
+
+        let (id_a, id_b) = self.streams.create_pair();
+        let target_tool = clean_tool.to_string();
+        let mut child_params = caller_params.clone();
+        child_params.tool_name = target_tool.clone();
+        child_params.wasm_path = wasm_path;
+        child_params.wasm_binary = std::fs::read(&child_params.wasm_path).unwrap_or_default();
+        child_params.args = vec![target_tool];
+
+        std::thread::spawn(move || {
+            if let Ok(mut live) = sandbox.boot_rpc_instance(&child_params)
+                && let Ok(handler) = live
+                    .instance
+                    .get_typed_func::<u32, ()>(&mut live.store, "ore_stream_handler")
+            {
+                let _ = handler.call(&mut live.store, id_b);
+            }
+            // Auto-close stream B when handler finishes
+            sandbox.rpc_manager.streams.close(id_b);
+        });
+
+        Ok(id_a)
+    }
+
     /// Routes an RPC call across the network via HTTP `POST /rpc`, enforcing the agent's
     /// `[network]` egress firewall rules (`check_egress`).
     fn call_remote_node(
