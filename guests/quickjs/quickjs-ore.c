@@ -62,6 +62,23 @@ extern uint64_t host_ore_rpc_parallel(
     const uint8_t* batch_ptr, uint32_t batch_len
 );
 
+// Streaming Hypervisor Imports
+__attribute__((import_module("env"), import_name("ore_stream_open")))
+extern int32_t host_ore_stream_open(
+    const char* target_ptr, uint32_t target_len
+);
+
+__attribute__((import_module("env"), import_name("ore_stream_write")))
+extern int32_t host_ore_stream_write(
+    uint32_t stream_id, const uint8_t* data_ptr, uint32_t data_len
+);
+
+__attribute__((import_module("env"), import_name("ore_stream_read")))
+extern uint64_t host_ore_stream_read(uint32_t stream_id);
+
+__attribute__((import_module("env"), import_name("ore_stream_close")))
+extern int32_t host_ore_stream_close(uint32_t stream_id);
+
 // Helper: extracts raw bytes from an ArrayBuffer, TypedArray (Uint8Array), or String argument
 static const uint8_t* js_extract_bytes(
     JSContext *ctx,
@@ -308,6 +325,83 @@ static JSValue js_ore_rpc_parallel(JSContext *ctx, JSValueConst this_val, int ar
     return ab;
 }
 
+// __ore__.streamOpen(target) -> Int32
+static JSValue js_ore_stream_open(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__ore__.streamOpen requires 1 argument: (target)");
+    }
+    size_t target_len = 0;
+    const char *target = JS_ToCStringLen(ctx, &target_len, argv[0]);
+    if (!target) return JS_EXCEPTION;
+
+    int32_t id = host_ore_stream_open(target, (uint32_t)target_len);
+    JS_FreeCString(ctx, target);
+    return JS_NewInt32(ctx, id);
+}
+
+// __ore__.streamWrite(stream_id, buffer) -> Int32
+static JSValue js_ore_stream_write(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 2) {
+        return JS_ThrowTypeError(ctx, "__ore__.streamWrite requires 2 arguments: (streamId, data)");
+    }
+    
+    uint32_t stream_id;
+    if (JS_ToUint32(ctx, &stream_id, argv[0])) return JS_EXCEPTION;
+
+    size_t data_len = 0;
+    const char *cstr_to_free = NULL;
+    // Uses our unified raw bytes extractor!
+    const uint8_t *data = js_extract_bytes(ctx, argv[1], &data_len, &cstr_to_free);
+
+    if (!data) {
+        if (cstr_to_free) JS_FreeCString(ctx, cstr_to_free);
+        return JS_ThrowTypeError(ctx, "Invalid data argument to __ore__.streamWrite");
+    }
+
+    int32_t res = host_ore_stream_write(stream_id, data, (uint32_t)data_len);
+    
+    if (cstr_to_free) JS_FreeCString(ctx, cstr_to_free);
+    return JS_NewInt32(ctx, res);
+}
+
+// __ore__.streamRead(stream_id) -> ArrayBuffer
+static JSValue js_ore_stream_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__ore__.streamRead requires 1 argument: (streamId)");
+    }
+
+    uint32_t stream_id;
+    if (JS_ToUint32(ctx, &stream_id, argv[0])) return JS_EXCEPTION;
+
+    uint64_t packed = host_ore_stream_read(stream_id);
+    if (packed == 0) {
+        // EOF
+        return JS_NewArrayBufferCopy(ctx, NULL, 0); 
+    }
+
+    uint32_t out_ptr = (uint32_t)(packed >> 32);
+    uint32_t out_len = (uint32_t)(packed & 0xFFFFFFFFULL);
+    uint8_t *raw_ptr = (uint8_t*)(uintptr_t)out_ptr;
+
+    JSValue ab = JS_NewArrayBufferCopy(ctx, raw_ptr, (size_t)out_len);
+    ore_free(out_ptr, out_len);
+    
+    return ab;
+}
+
+// __ore__.streamClose(stream_id) -> Int32
+static JSValue js_ore_stream_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__ore__.streamClose requires 1 argument: (streamId)");
+    }
+
+    uint32_t stream_id;
+    if (JS_ToUint32(ctx, &stream_id, argv[0])) return JS_EXCEPTION;
+
+    int32_t res = host_ore_stream_close(stream_id);
+    return JS_NewInt32(ctx, res);
+}
+
 // Inject globalThis.__ore__
 void js_init_ore_bridge(JSContext *ctx) {
     JSValue global_obj = JS_GetGlobalObject(ctx);
@@ -319,6 +413,10 @@ void js_init_ore_bridge(JSContext *ctx) {
     JS_SetPropertyStr(ctx, ore_obj, "rpcSpawn", JS_NewCFunction(ctx, js_ore_rpc_spawn, "rpcSpawn", 1));
     JS_SetPropertyStr(ctx, ore_obj, "rpcClose", JS_NewCFunction(ctx, js_ore_rpc_close, "rpcClose", 1));
     JS_SetPropertyStr(ctx, ore_obj, "rpcParallel", JS_NewCFunction(ctx, js_ore_rpc_parallel, "rpcParallel", 3));
+    JS_SetPropertyStr(ctx, ore_obj, "streamOpen", JS_NewCFunction(ctx, js_ore_stream_open, "streamOpen", 1));
+    JS_SetPropertyStr(ctx, ore_obj, "streamWrite", JS_NewCFunction(ctx, js_ore_stream_write, "streamWrite", 2));
+    JS_SetPropertyStr(ctx, ore_obj, "streamRead", JS_NewCFunction(ctx, js_ore_stream_read, "streamRead", 1));
+    JS_SetPropertyStr(ctx, ore_obj, "streamClose", JS_NewCFunction(ctx, js_ore_stream_close, "streamClose", 1));
     JS_SetPropertyStr(ctx, global_obj, "__ore__", ore_obj);
 
     JS_FreeValue(ctx, global_obj);
