@@ -2,6 +2,7 @@
 name = "ore-server"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
