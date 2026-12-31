@@ -14,7 +14,7 @@ pub async fn auth_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    // 1. Extract the Authorization header
+    // Extract the Authorization header
     if let Some(auth_header) = headers.get("Authorization")
         && let Ok(auth_str) = auth_header.to_str()
         && auth_str == format!("Bearer {}", state.auth_token)
