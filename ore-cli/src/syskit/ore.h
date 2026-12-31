@@ -70,6 +70,25 @@ extern unsigned long long __ore_stream_read(unsigned int stream_id);
 __attribute__((import_module("env"), import_name("ore_stream_close")))
 extern int __ore_stream_close(unsigned int stream_id);
 
+// ─── Raw WebAssembly Imports for Layer 7 Networking (Egress Firewall) ────────
+__attribute__((import_module("ore"), import_name("fetch")))
+extern int __ore_fetch(
+    const char* method_ptr, unsigned int method_len,
+    const char* url_ptr, unsigned int url_len,
+    const char* headers_ptr, unsigned int headers_len,
+    const void* body_ptr, unsigned int body_len,
+    const char* filename_ptr, unsigned int filename_len
+);
+
+__attribute__((import_module("ore"), import_name("fetch_async")))
+extern int __ore_fetch_async(
+    const char* method_ptr, unsigned int method_len,
+    const char* url_ptr, unsigned int url_len,
+    const char* headers_ptr, unsigned int headers_len,
+    const void* body_ptr, unsigned int body_len,
+    const char* filename_ptr, unsigned int filename_len
+);
+
 // Exported Guest Allocators for ORE-RPC Hardware Memcpy
 __attribute__((export_name("ore_alloc"), visibility("default")))
 unsigned int ore_alloc(unsigned int size) {
@@ -192,6 +211,44 @@ static inline OreSlice ore_stream_read(int stream_id) {
 static inline int ore_stream_close(int stream_id) {
     return __ore_stream_close((unsigned int)stream_id);
 }
+
+// ─── Network Wrappers ────────────────────────────────────────────────────────
+// Executes a synchronous HTTP request and streams the response to VFS /ore_tmp/<filename>
+static inline int ore_fetch(
+    const char* method, 
+    const char* url, 
+    const char* headers,
+    const void* body, 
+    unsigned int body_len, 
+    const char* filename
+) {
+    return __ore_fetch(
+        method, __ore_strlen(method),
+        url, __ore_strlen(url),
+        headers ? headers : "", headers ? __ore_strlen(headers) : 0,
+        body ? body : "", body_len,
+        filename, __ore_strlen(filename)
+    );
+}
+
+// Executes an asynchronous HTTP request (returns 0 instantly, streams to VFS in background)
+static inline int ore_fetch_async(
+    const char* method, 
+    const char* url, 
+    const char* headers,
+    const void* body, 
+    unsigned int body_len, 
+    const char* filename
+) {
+    return __ore_fetch_async(
+        method, __ore_strlen(method),
+        url, __ore_strlen(url),
+        headers ? headers : "", headers ? __ore_strlen(headers) : 0,
+        body ? body : "", body_len,
+        filename, __ore_strlen(filename)
+    );
+}
+
 
 #endif // ORE_PLUGIN_MODE
 

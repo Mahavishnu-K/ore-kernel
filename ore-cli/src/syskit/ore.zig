@@ -87,6 +87,26 @@ const __ore_stream_close = @extern(
     },
 );
 
+const __ore_fetch = @extern(
+    *const fn ([*]const u8, u32, [*]const u8, u32, [*]const u8, u32, [*]const u8, u32, [*]const u8, u32) callconv(.c) i32,
+    .{
+        .name = "fetch",
+        .module_name = "ore",
+        .linkage = .strong,
+    },
+);
+
+const __ore_fetch_async = @extern(
+    *const fn ([*]const u8, u32, [*]const u8, u32, [*]const u8, u32, [*]const u8, u32, [*]const u8, u32) callconv(.c) i32,
+    .{
+        .name = "fetch_async",
+        .module_name = "ore",
+        .linkage = .strong,
+    },
+);
+
+
+
 // ─── EXPORTED GUEST ALLOCATORS FOR ORE-RPC MEMCPY ────────────────────────────
 export fn ore_alloc(size: u32) u32 {
     if (size == 0) return 0;
@@ -265,3 +285,31 @@ pub const Stream = struct {
         _ = __ore_stream_close(self.id);
     }
 };
+
+// ─── ORE NETWORK API ─────────────────────────────────────────────────────────
+
+/// Executes a synchronous HTTP request and streams the response to VFS /ore_tmp/<filename>
+pub fn fetch(method: []const u8, url: []const u8, headers: ?[]const u8, body: ?[]const u8, filename: []const u8) i32 {
+    const h = headers orelse "";
+    const b = body orelse "";
+    return __ore_fetch(
+        method.ptr, @as(u32, @intCast(method.len)),
+        url.ptr, @as(u32, @intCast(url.len)),
+        h.ptr, @as(u32, @intCast(h.len)),
+        b.ptr, @as(u32, @intCast(b.len)),
+        filename.ptr, @as(u32, @intCast(filename.len)),
+    );
+}
+
+/// Executes an asynchronous HTTP request (returns 0 instantly, streams to VFS in background)
+pub fn fetchAsync(method: []const u8, url: []const u8, headers: ?[]const u8, body: ?[]const u8, filename: []const u8) i32 {
+    const h = headers orelse "";
+    const b = body orelse "";
+    return __ore_fetch_async(
+        method.ptr, @as(u32, @intCast(method.len)),
+        url.ptr, @as(u32, @intCast(url.len)),
+        h.ptr, @as(u32, @intCast(h.len)),
+        b.ptr, @as(u32, @intCast(b.len)),
+        filename.ptr, @as(u32, @intCast(filename.len)),
+    );
+}
