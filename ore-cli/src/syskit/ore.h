@@ -52,6 +52,24 @@ extern int __ore_rpc_close(
     const char* uri_ptr, unsigned int uri_len
 );
 
+__attribute__((import_module("env"), import_name("ore_stream_open")))
+extern int __ore_stream_open(
+    const char* target_ptr, unsigned int target_len
+);
+
+__attribute__((import_module("env"), import_name("ore_stream_write")))
+extern int __ore_stream_write(
+    unsigned int stream_id,
+    const void* data_ptr,
+    unsigned int data_len
+);
+
+__attribute__((import_module("env"), import_name("ore_stream_read")))
+extern unsigned long long __ore_stream_read(unsigned int stream_id);
+
+__attribute__((import_module("env"), import_name("ore_stream_close")))
+extern int __ore_stream_close(unsigned int stream_id);
+
 // Exported Guest Allocators for ORE-RPC Hardware Memcpy
 __attribute__((export_name("ore_alloc"), visibility("default")))
 unsigned int ore_alloc(unsigned int size) {
@@ -153,6 +171,26 @@ static inline OreSlice ore_rpc_spawn(const char* tool_name) {
 
 static inline int ore_rpc_close_uri(const char* uri, unsigned int uri_len) {
     return __ore_rpc_close(uri, uri_len);
+}
+
+static inline int ore_stream_open(const char* target) {
+    return __ore_stream_open(target, __ore_strlen(target));
+}
+
+static inline int ore_stream_write(int stream_id, const void* data, unsigned int data_len) {
+    return __ore_stream_write((unsigned int)stream_id, data, data_len);
+}
+
+static inline OreSlice ore_stream_read(int stream_id) {
+    unsigned long long packed = __ore_stream_read((unsigned int)stream_id);
+    OreSlice out;
+    out.ptr = (unsigned char*)(unsigned long)(unsigned int)(packed >> 32);
+    out.len = (unsigned int)(packed & 0xFFFFFFFFULL);
+    return out;
+}
+
+static inline int ore_stream_close(int stream_id) {
+    return __ore_stream_close((unsigned int)stream_id);
 }
 
 #endif // ORE_PLUGIN_MODE

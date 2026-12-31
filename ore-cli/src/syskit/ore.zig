@@ -55,6 +55,38 @@ const __ore_rpc_close = @extern(
     },
 );
 
+const __ore_stream_open = @extern(
+    *const fn ([*]const u8, u32) callconv(.c) i32,
+    .{
+        .name = "ore_stream_open",
+        .linkage = .strong,
+    },
+);
+
+const __ore_stream_write = @extern(
+    *const fn (u32, [*]const u8, u32) callconv(.c) i32,
+    .{
+        .name = "ore_stream_write",
+        .linkage = .strong,
+    },
+);
+
+const __ore_stream_read = @extern(
+    *const fn (u32) callconv(.c) u64,
+    .{
+        .name = "ore_stream_read",
+        .linkage = .strong,
+    },
+);
+
+const __ore_stream_close = @extern(
+    *const fn (u32) callconv(.c) i32,
+    .{
+        .name = "ore_stream_close",
+        .linkage = .strong,
+    },
+);
+
 // ─── EXPORTED GUEST ALLOCATORS FOR ORE-RPC MEMCPY ────────────────────────────
 export fn ore_alloc(size: u32) u32 {
     if (size == 0) return 0;
@@ -194,5 +226,42 @@ pub const Actor = struct {
             std.heap.wasm_allocator.free(self.uri_buf);
             self.uri_buf = &[_]u8{};
         }
+    }
+};
+
+// Full duplex streaming support
+pub const Stream = struct {
+    id: u32,
+
+    pub fn open(target: []const u8) OreError!Stream {
+        const id = __ore_stream_open(target.ptr, @as(u32, @intCast(target.len)));
+        if (id < 0) return error.StreamOpenFailed;
+        return Stream{ .id = @as(u32, @intCast(id)) };
+    }
+
+    pub fn incoming(id: u32) Stream {
+        return Stream{ .id = id };
+    }
+
+    pub fn write(self: Stream, data: []const u8) OreError!usize {
+        const res = __ore_stream_write(self.id, data.ptr, @as(u32, @intCast(data.len)));
+        if (res < 0) return error.StreamWriteFailed;
+        return @as(usize, @intCast(res));
+    }
+
+    pub fn read(self: Stream) []u8 {
+        const packed = __ore_stream_read(self.id);
+        if (packed == 0) return &[_]u8{};
+        
+        const out_ptr = @as(usize, @intCast(packed >> 32));
+        const out_len = @as(usize, @intCast(packed & 0xFFFF_FFFF));
+        if (out_ptr == 0 or out_len == 0) return &[_]u8{};
+        
+        const raw_ptr: [*]u8 = @ptrFromInt(out_ptr);
+        return raw_ptr[0..out_len];
+    }
+
+    pub fn close(self: Stream) void {
+        _ = __ore_stream_close(self.id);
     }
 };
